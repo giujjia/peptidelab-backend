@@ -1,0 +1,198 @@
+import os
+import json
+import sqlite3
+from typing import Dict, List, Any, Optional
+import pandas as pd
+
+class SessionStore:
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+
+    def obter_conexao(self):
+        # garante existencia da pasta destino
+        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        return sqlite3.connect(self.db_path)
+
+    def ler_metadata(self, key: str, default: Any = None) -> Any:
+        conexao = self.obter_conexao()
+        try:
+            cursor = conexao.cursor()
+            cursor.execute("CREATE TABLE IF NOT EXISTS _metadata (key TEXT PRIMARY KEY, val TEXT)")
+            conexao.commit()
+            cursor.execute("SELECT val FROM _metadata WHERE key=?", (key,))
+            linha = cursor.fetchone()
+            if linha:
+                return json.loads(linha[0])
+            return default
+        finally:
+            conexao.close()
+
+    def gravar_metadata(self, key: str, val: Any):
+        conexao = self.obter_conexao()
+        try:
+            cursor = conexao.cursor()
+            cursor.execute("CREATE TABLE IF NOT EXISTS _metadata (key TEXT PRIMARY KEY, val TEXT)")
+            cursor.execute("INSERT OR REPLACE INTO _metadata (key, val) VALUES (?, ?)", (key, json.dumps(val)))
+            conexao.commit()
+        finally:
+            conexao.close()
+
+    def obter_mapeamento(self) -> Dict[str, Any]:
+        return self.ler_metadata("sheet_mapping", {"original_to_safe": {}})
+
+    def escrever_aba(self, original_name: str, df: pd.DataFrame):
+        chave = original_name.lower()
+        mapeamento = self.obter_mapeamento()
+        if chave in mapeamento["original_to_safe"]:
+            tabela_segura = mapeamento["original_to_safe"][chave]["safe_table"]
+            mapa_colunas = mapeamento["original_to_safe"][chave]["columns"]
+        else:
+            indice = len(mapeamento["original_to_safe"])
+            tabela_segura = f"sheet_{indice}"
+            mapa_colunas = {}
+        for col in df.columns:
+            if col not in mapa_colunas:
+                col_idx = len(mapa_colunas)
+                mapa_colunas[col] = f"col_{col_idx}"
+        df_renomeado = df.rename(columns=mapa_colunas)
+        conexao = self.obter_conexao()
+        try:
+            df_renomeado.to_sql(tabela_segura, conexao, if_exists="replace", index=False)
+        finally:
+            conexao.close()
+        mapeamento["original_to_safe"][chave] = {
+            "original_name": original_name,
+            "safe_table": tabela_segura,
+            "columns": mapa_colunas
+        }
+        self.gravar_metadata("sheet_mapping", mapeamento)
+
+    def ler_aba(self, original_name: str) -> Optional[pd.DataFrame]:
+        chave = original_name.lower()
+        mapeamento = self.obter_mapeamento()
+        if chave not in mapeamento["original_to_safe"]:
+            return None
+        info = mapeamento["original_to_safe"][chave]
+        tabela_segura = info["safe_table"]
+        mapa_colunas = info["columns"]
+        conexao = self.obter_conexao()
+        try:
+            df_renomeado = pd.read_sql_query(f'SELECT * FROM "{tabela_segura}"', conexao)
+        finally:
+            conexao.close()
+        mapa_reverso = {v: k for k, v in mapa_colunas.items()}
+        return df_renomeado.rename(columns=mapa_reverso)
+
+    def deletar_aba(self, original_name: str):
+        chave = original_name.lower()
+        mapeamento = self.obter_mapeamento()
+        if chave in mapeamento["original_to_safe"]:
+            tabela_segura = mapeamento["original_to_safe"][chave]["safe_table"]
+            conexao = self.obter_conexao()
+            try:
+                conexao.execute(f'DROP TABLE IF EXISTS "{tabela_segura}"')
+                conexao.commit()
+            finally:
+                conexao.close()
+            del mapeamento["original_to_safe"][chave]
+            self.gravar_metadata("sheet_mapping", mapeamento)
+
+    def listar_abas(self) -> List[str]:
+        mapeamento = self.obter_mapeamento()
+        return [info["original_name"] for info in mapeamento["original_to_safe"].values()]
+
+    def obter_pagina_aba(
+        self,
+        original_name: str,
+        page: int = 1,
+        page_size: int = 50,
+        colunas_ocultas: List[str] = None,
+        search: Optional[str] = None
+    ) -> Dict[str, Any]:
+        if colunas_ocultas is None:
+            colunas_ocultas = []
+        chave = original_name.lower()
+        mapeamento = self.obter_mapeamento()
+        if chave not in mapeamento["original_to_safe"]:
+            return {"error": f"Sheet '{original_name}' nao encontrada"}
+        info = mapeamento["original_to_safe"][chave]
+        tabela_segura = info["safe_table"]
+        mapa_colunas = info["columns"]
+        todas_colunas = list(mapa_colunas.keys())
+        colunas_visiveis = [c for c in todas_colunas if c not in colunas_ocultas]
+
+        where_clause = ""
+        where_params = []
+        if search and colunas_visiveis:
+            clausulas = [f'CAST("{mapa_colunas[c]}" AS TEXT) LIKE ?' for c in colunas_visiveis]
+            where_clause = f" WHERE ({' OR '.join(clausulas)})"
+            where_params = [f"%{search}%"] * len(colunas_visiveis)
+
+        conexao = self.obter_conexao()
+        try:
+            cursor = conexao.cursor()
+            cursor.execute(f'SELECT count(*) FROM "{tabela_segura}"{where_clause}', where_params)
+            total_linhas = cursor.fetchone()[0]
+            total_paginas = max(1, (total_linhas + page_size - 1) // page_size) if total_linhas > 0 else 1
+            page = max(1, min(page, total_paginas))
+            offset = (page - 1) * page_size
+            if not colunas_visiveis:
+                return {
+                    "columns": [],
+                    "all_columns": todas_colunas,
+                    "data": [],
+                    "total_rows": total_linhas,
+                    "page": page,
+                    "page_size": page_size,
+                    "total_pages": total_paginas,
+                }
+            partes_select = []
+            for col in colunas_visiveis:
+                col_segura = mapa_colunas[col]
+                alias_escapado = col.replace('"', '""')
+                partes_select.append(f'"{col_segura}" AS "{alias_escapado}"')
+            query_select = ", ".join(partes_select)
+            query = f'SELECT {query_select} FROM "{tabela_segura}"{where_clause} LIMIT ? OFFSET ?'
+            params = where_params + [page_size, offset]
+            cursor.execute(query, params)
+            nomes_colunas = [desc[0] for desc in cursor.description]
+            data = []
+            for linha in cursor.fetchall():
+                data.append(dict(zip(nomes_colunas, linha)))
+            for registro in data:
+                for k, v in registro.items():
+                    if v is None:
+                        registro[k] = ""
+            return {
+                "columns": colunas_visiveis,
+                "all_columns": todas_colunas,
+                "data": data,
+                "total_rows": total_linhas,
+                "page": page,
+                "page_size": page_size,
+                "total_pages": total_paginas,
+            }
+        finally:
+            conexao.close()
+
+    def ler_dbpepmutref(self) -> Optional[pd.DataFrame]:
+        conexao = self.obter_conexao()
+        try:
+            cursor = conexao.cursor()
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='_dbpepmutref'")
+            if not cursor.fetchone():
+                return None
+            return pd.read_sql_query("SELECT * FROM _dbpepmutref", conexao)
+        finally:
+            conexao.close()
+
+    def gravar_dbpepmutref(self, val: Optional[pd.DataFrame]):
+        conexao = self.obter_conexao()
+        try:
+            if val is None:
+                conexao.execute("DROP TABLE IF EXISTS _dbpepmutref")
+                conexao.commit()
+            else:
+                val.to_sql("_dbpepmutref", conexao, if_exists="replace", index=False)
+        finally:
+            conexao.close()

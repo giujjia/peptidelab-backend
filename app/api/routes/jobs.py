@@ -1,0 +1,338 @@
+from fastapi import (
+    APIRouter,
+    Depends,
+    UploadFile,
+    File,
+    Form,
+    HTTPException,
+    BackgroundTasks,
+)
+from starlette.concurrency import run_in_threadpool
+from app.processors.missense import process_missense
+from app.processors.indel import process_indel
+from app.processors.frameshift import process_frameshift
+from app.processors.stoploss import process_stoploss
+import shutil
+from fastapi.responses import FileResponse, StreamingResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+from typing import List, Optional
+from app.core.database import AsyncSessionLocal, get_db
+from app.auth.security import get_current_user_id
+from app.models.job import Job, JobStatus
+from app.schemas.job import JobResponse, JobCreate, MutationType
+from app.services.storage import save_upload_file
+from app.core.rate_limiter import rate_limiter
+from app.core.config import settings
+import os
+import uuid
+import zipfile
+import io
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(SCRIPT_DIR)))
+STORAGE_DIR = os.path.join(PROJECT_ROOT, "storage")
+
+REF_NP = os.path.join(STORAGE_DIR, "data", "refseqHumanFullNP.fasta")
+REF_NM = os.path.join(STORAGE_DIR, "data", "refseqHumanFullNM.fasta")
+NM_CDS = os.path.join(STORAGE_DIR, "data", "nm_cds_positions.tsv")
+
+def cleanup_guest_dir(directory: str):
+    try:
+        if os.path.exists(directory):
+            shutil.rmtree(directory)
+    except Exception:
+        pass
+
+
+router = APIRouter()
+
+
+
+async def get_user_storage_usage(user_id: uuid.UUID, db: AsyncSession) -> int:
+    result = await db.execute(select(Job).where(Job.user_id == user_id))
+    jobs = result.scalars().all()
+    total_size = 0
+    for job in jobs:
+        paths = [
+            job.file_url,
+            job.output_fasta_path,
+            job.output_dbf_path,
+            job.output_dbpepmutref_path,
+            job.output_inframe_path,
+            job.output_ext_path
+        ]
+        for path in paths:
+            if path and os.path.exists(path):
+                try:
+                    total_size += os.path.getsize(path)
+                except Exception:
+                    pass
+    return total_size
+
+@router.post("/", response_model=JobResponse, status_code=201, dependencies=[Depends(rate_limiter(limite=5, janela=60))])
+async def create_job(
+    mutation_type: MutationType = Form(...),
+    input_mode: str = Form(...),
+    input_text: Optional[str] = Form(None),
+    file: Optional[UploadFile] = File(None),
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    usage = await get_user_storage_usage(user_id, db)
+    if usage >= settings.USER_STORAGE_QUOTA:
+        raise HTTPException(
+            status_code=400,
+            detail="Cota de armazenamento excedida (200 MB). Por favor, exclua um job antigo para liberar espaço. Nota: Todos os arquivos de resultados são mantidos por até 60 dias."
+        )
+
+    if input_mode == "text":
+        if not input_text:
+            raise HTTPException(status_code=400, detail="Text input is required when input_mode is 'text'")
+        lines = [l for l in input_text.strip().splitlines() if l.strip()]
+        if len(lines) > 500:
+            raise HTTPException(status_code=400, detail="Limite de 500 linhas excedido para entrada de texto.")
+    
+    file_url = None
+    if input_mode == "file":
+        if not file:
+            raise HTTPException(status_code=400, detail="File is required when input_mode is 'file'")
+        try:
+            file_url = await save_upload_file(file)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    job = Job(
+        user_id=user_id,
+        mutation_type=mutation_type,
+        input_mode=input_mode,
+        input_text=input_text,
+        file_url=file_url
+    )
+    
+    db.add(job)
+    await db.commit()
+    await db.refresh(job)
+
+    resp = JobResponse.model_validate(job)
+    resp.size_bytes = 0
+    return resp
+
+@router.get("/", response_model=List[JobResponse])
+async def list_jobs(
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(select(Job).where(Job.user_id == user_id).order_by(Job.created_at.desc()))
+    jobs = result.scalars().all()
+    resps = []
+    for j in jobs:
+        resp = JobResponse.model_validate(j)
+        size = 0
+        for path in [j.file_url, j.output_fasta_path, j.output_dbf_path, j.output_dbpepmutref_path, j.output_inframe_path, j.output_ext_path]:
+            if path and os.path.exists(path):
+                try:
+                    size += os.path.getsize(path)
+                except Exception:
+                    pass
+        resp.size_bytes = size
+        resps.append(resp)
+    return resps
+
+@router.get("/{job_id}/outputs/{file_type}")
+async def download_output(
+    job_id: str,
+    file_type: str,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    try:
+        job_uuid = uuid.UUID(job_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Job not found or access denied")
+
+    result = await db.execute(
+        select(Job).where(Job.id == job_uuid, Job.user_id == user_id)
+    )
+    job = result.scalars().first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found or access denied")
+    
+    if job.status != JobStatus.COMPLETED:
+        raise HTTPException(status_code=400, detail="Job is not completed yet")
+        
+    path = None
+    if file_type == "fasta":
+        path = job.output_fasta_path
+    elif file_type == "relation":
+        path = job.output_dbpepmutref_path
+    elif file_type == "dbf":
+        path = job.output_dbf_path
+    elif file_type == "inframe":
+        path = job.output_inframe_path
+    elif file_type == "ext":
+        path = job.output_ext_path
+    else:
+        raise HTTPException(status_code=400, detail="Invalid file type. Use 'fasta', 'relation', 'dbf', 'inframe' or 'ext'")
+        
+    if not path or not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="File not found on server")
+        
+    filename = os.path.basename(path)
+    return FileResponse(path, media_type="text/plain", filename=filename)
+
+@router.get("/{job_id}/outputs/zip")
+async def download_all_outputs_zip(
+    job_id: str,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    try:
+        job_uuid = uuid.UUID(job_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Job not found or access denied")
+
+    result = await db.execute(
+        select(Job).where(Job.id == job_uuid, Job.user_id == user_id)
+    )
+    job = result.scalars().first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found or access denied")
+    
+    if job.status != JobStatus.COMPLETED:
+        raise HTTPException(status_code=400, detail="Job is not completed yet")
+        
+    paths = [
+        job.output_fasta_path,
+        job.output_dbpepmutref_path,
+        job.output_dbf_path,
+        job.output_inframe_path,
+        job.output_ext_path,
+    ]
+    existing_paths = [p for p in paths if p and os.path.exists(p)]
+    
+    if not existing_paths:
+        raise HTTPException(status_code=404, detail="No output files found")
+
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, "a", zipfile.ZIP_DEFLATED, False) as zip_file:
+        for file_path in existing_paths:
+            filename = os.path.basename(file_path)
+            zip_file.write(file_path, arcname=filename)
+            
+    zip_buffer.seek(0)
+    
+    return StreamingResponse(
+        zip_buffer, 
+        media_type="application/zip", 
+        headers={"Content-Disposition": f"attachment; filename=peptidelab_job_{job_id}_outputs.zip"}
+    )
+
+@router.delete("/{job_id}", status_code=200)
+async def delete_job(
+    job_id: str,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    from app.services.job_lifecycle import JobLifecycleService
+    sucesso, msg, del_res = await JobLifecycleService.delete_user_job(db, job_id, user_id)
+    if not sucesso:
+        raise HTTPException(status_code=400 if "Falha na exclusão" in msg else 404, detail=msg)
+    return {"message": msg, "details": {"removed": del_res.removed, "missing": del_res.missing}}
+
+
+@router.post("/guest", dependencies=[Depends(rate_limiter(limite=3, janela=60))])
+async def guest_analysis(
+    background_tasks: BackgroundTasks,
+    mutation_type: MutationType = Form(...),
+    input_mode: str = Form(...),
+    input_text: Optional[str] = Form(None),
+    file: Optional[UploadFile] = File(None),
+):
+    if input_mode not in ("text", "file"):
+        raise HTTPException(status_code=400, detail="Invalid input_mode")
+
+    # 1. Validação de limites
+    content = b""
+    if input_mode == "text":
+        if not input_text:
+            raise HTTPException(status_code=400, detail="Text input is required when input_mode is 'text'")
+        muts = [line.strip() for line in input_text.strip().splitlines() if line.strip()]
+        if len(muts) > 10:
+            raise HTTPException(status_code=400, detail="Limit of 10 mutations exceeded for Guest Mode")
+    else:
+        if not file:
+            raise HTTPException(status_code=400, detail="File is required when input_mode is 'file'")
+        # Limite de 100 KB
+        content = await file.read(100 * 1024 + 1)
+        if len(content) > 100 * 1024:
+            raise HTTPException(status_code=400, detail="File size exceeds the 100 KB limit for Guest Mode")
+
+    request_uuid = str(uuid.uuid4())
+    base_storage = os.environ.get("TEST_STORAGE_PATH", "/app/storage")
+    guest_dir = os.path.join(base_storage, "guest", request_uuid)
+    os.makedirs(guest_dir, exist_ok=True)
+
+    input_file = os.path.join(guest_dir, "input.txt")
+    try:
+        if input_mode == "text":
+            with open(input_file, "w") as f:
+                f.write(input_text)
+        else:
+            with open(input_file, "wb") as f:
+                f.write(content)
+
+        base_out = os.path.join(guest_dir, "output")
+
+        # 2. Executa processador correspondente assincronamente em threadpool
+        if mutation_type == MutationType.missense:
+            out_fasta = f"{base_out}_output.fasta"
+            out_tsv = f"{base_out}_relation.tsv"
+            out_dbf = f"{base_out}_dbf.fasta"
+            await run_in_threadpool(process_missense, input_file, REF_NP, out_fasta, out_tsv, out_dbf)
+
+        elif mutation_type == MutationType.indel:
+            out_fasta = f"{base_out}_output.fasta"
+            out_tsv = f"{base_out}_relation.tsv"
+            out_dbf = f"{base_out}_dbf.fasta"
+            await run_in_threadpool(process_indel, input_file, REF_NP, out_fasta, out_tsv, out_dbf)
+
+        elif mutation_type == MutationType.frameshift:
+            out_fasta = f"{base_out}_frameshift.fasta"
+            out_inframe = f"{base_out}_inframe.fasta"
+            out_ext = f"{base_out}_ext.fasta"
+            await run_in_threadpool(process_frameshift, input_file, REF_NM, NM_CDS, out_fasta, out_inframe, out_ext)
+
+        elif mutation_type == MutationType.stoploss:
+            out_fasta = f"{base_out}_output.fasta"
+            out_tsv = f"{base_out}_relation.tsv"
+            await run_in_threadpool(process_stoploss, input_file, REF_NM, NM_CDS, out_fasta, out_tsv)
+
+        # 3. Compacta os arquivos de saída gerados no ZIP
+        zip_path = os.path.join(guest_dir, "outputs.zip")
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+            for root, _, files in os.walk(guest_dir):
+                for file_name in files:
+                    file_p = os.path.join(root, file_name)
+                    if file_p != input_file and file_p != zip_path:
+                        z.write(file_p, arcname=file_name)
+
+        if not os.path.exists(zip_path) or os.path.getsize(zip_path) == 0:
+            raise ValueError("Falha ao gerar o arquivo ZIP de resultados")
+
+        # Agenda a limpeza do diretório
+        background_tasks.add_task(cleanup_guest_dir, guest_dir)
+
+        return FileResponse(
+            zip_path,
+            media_type="application/zip",
+            filename=f"peptidelab_guest_{request_uuid[:8]}.zip"
+        )
+
+    except Exception as e:
+        if os.path.exists(guest_dir):
+            try:
+                shutil.rmtree(guest_dir)
+            except Exception:
+                pass
+        raise HTTPException(status_code=400, detail=f"Erro no processamento bioinformatico: {str(e)}")

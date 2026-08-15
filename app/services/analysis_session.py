@@ -1,0 +1,217 @@
+import uuid
+import time
+import os
+import collections.abc
+import logging
+import pandas as pd
+from typing import Dict, List, Optional, Any
+
+logger = logging.getLogger(__name__)
+
+# Nomes comuns para cada campo logico
+COLUMN_ALIASES = {
+    "locus": ["locus", "proteinid", "accession", "protein_id", "protein id"],
+    "peptide_sequence": ["peptidesequence", "peptide_sequence", "sequence", "peptide", "peptide sequence"],
+    "protein_locci": ["theproteinlocci", "proteinlocci", "protein_locci", "theprotein locci", "protein"],
+}
+
+# Permite override de STORAGE_PATH em testes
+BASE_STORAGE = os.environ.get("TEST_STORAGE_PATH", "/app/storage")
+SESSIONS_DIR = os.path.join(BASE_STORAGE, "sessions")
+
+SESSION_TTL = 1800
+
+class DiskSheetsCache(collections.abc.MutableMapping):
+    def __init__(self, db_path: str):
+        from app.repositories.session_store import SessionStore
+        self.store = SessionStore(db_path)
+
+    def __getitem__(self, key: str):
+        df = self.store.ler_aba(key)
+        if df is None:
+            raise KeyError(key)
+        return df
+
+    def __setitem__(self, key: str, value: pd.DataFrame):
+        self.store.escrever_aba(key, value)
+
+    def __delitem__(self, key: str):
+        self.store.deletar_aba(key)
+
+    def __iter__(self):
+        return iter(self.store.listar_abas())
+
+    def __len__(self):
+        return len(self.store.listar_abas())
+
+    def keys(self):
+        return list(self.__iter__())
+
+class AnalysisSession:
+    """Sessao em disco para dados de uma analise"""
+
+    def __init__(self, session_id: str, db_path: str):
+        from app.repositories.session_store import SessionStore
+        self.session_id = session_id
+        self.db_path = db_path
+        self.store = SessionStore(db_path)
+        self.sheets = DiskSheetsCache(db_path)
+
+    def _read_metadata(self, key: str, default: Any = None) -> Any:
+        return self.store.ler_metadata(key, default)
+
+    def _write_metadata(self, key: str, val: Any):
+        self.store.gravar_metadata(key, val)
+
+    @property
+    def column_mapping(self) -> Dict[str, Dict[str, str]]:
+        return self._read_metadata("column_mapping", {})
+
+    @column_mapping.setter
+    def column_mapping(self, val: Dict[str, Dict[str, str]]):
+        self._write_metadata("column_mapping", val)
+
+    @property
+    def hidden_columns(self) -> Dict[str, List[str]]:
+        return self._read_metadata("hidden_columns", {})
+
+    @hidden_columns.setter
+    def hidden_columns(self, val: Dict[str, List[str]]):
+        self._write_metadata("hidden_columns", val)
+
+    @property
+    def connected_job_id(self) -> Optional[str]:
+        return self._read_metadata("connected_job_id", None)
+
+    @connected_job_id.setter
+    def connected_job_id(self, val: Optional[str]):
+        self._write_metadata("connected_job_id", val)
+
+    @property
+    def user_id(self) -> Optional[str]:
+        return self._read_metadata("user_id", None)
+
+    @user_id.setter
+    def user_id(self, val: Optional[str]):
+        self._write_metadata("user_id", val)
+
+    @property
+    def created_at(self) -> float:
+        return self._read_metadata("created_at", time.time())
+
+    @created_at.setter
+    def created_at(self, val: float):
+        self._write_metadata("created_at", val)
+
+    @property
+    def last_accessed_at(self) -> float:
+        return self._read_metadata("last_accessed_at", time.time())
+
+    @last_accessed_at.setter
+    def last_accessed_at(self, val: float):
+        self._write_metadata("last_accessed_at", val)
+
+    @property
+    def dbpepmutref(self) -> Optional[pd.DataFrame]:
+        return self.store.ler_dbpepmutref()
+
+    @dbpepmutref.setter
+    def dbpepmutref(self, val: Optional[pd.DataFrame]):
+        self.store.gravar_dbpepmutref(val)
+
+    def get_sheet_data(self, sheet_name: str, page: int = 1, page_size: int = 50, search: Optional[str] = None) -> Dict[str, Any]:
+        """Retorna dados paginados de uma sheet com suporte a busca"""
+        ocultas = self.hidden_columns.get(sheet_name, [])
+        resultado = self.store.obter_pagina_aba(sheet_name, page, page_size, ocultas, search=search)
+        if "error" in resultado:
+            return resultado
+        return resultado
+
+def detectar_colunas(sheets: Dict[str, pd.DataFrame]) -> Dict[str, Dict[str, Optional[str]]]:
+    """Auto-detecta colunas chave em cada sheet"""
+    resultado = {}
+
+    for sheet_name, df in sheets.items():
+        colunas_lower = {c.lower().replace(" ", "").replace("_", ""): c for c in df.columns}
+        detectado = {}
+
+        for campo_logico, aliases in COLUMN_ALIASES.items():
+            match = None
+            for alias in aliases:
+                normalizado = alias.lower().replace(" ", "").replace("_", "")
+                if normalizado in colunas_lower:
+                    match = colunas_lower[normalizado]
+                    break
+            detectado[campo_logico] = match
+
+        resultado[sheet_name.lower()] = detectado
+
+    return resultado
+
+def criar_sessao(sheets: Dict[str, pd.DataFrame], user_id: Optional[str] = None) -> AnalysisSession:
+    """Cria nova sessao no SQLite"""
+    session_id = str(uuid.uuid4())
+    db_path = os.path.join(SESSIONS_DIR, f"{session_id}.db")
+    session = AnalysisSession(session_id, db_path)
+    # Salva os dataframes e metadata iniciais
+    for name, df in sheets.items():
+        session.sheets[name] = df
+    session.user_id = user_id
+    session.created_at = time.time()
+    session.last_accessed_at = time.time()
+    return session
+
+def obter_sessao(session_id: str, user_id: Optional[str] = None) -> Optional[AnalysisSession]:
+    """Retorna sessao pelo ID e valida ownership se fornecido"""
+    db_path = os.path.join(SESSIONS_DIR, f"{session_id}.db")
+    if not os.path.exists(db_path):
+        return None
+
+    session = AnalysisSession(session_id, db_path)
+    if time.time() - session.last_accessed_at > SESSION_TTL:
+        remover_sessao(session_id)
+        return None
+
+    if user_id is not None and session.user_id != user_id:
+        return None
+
+    session.last_accessed_at = time.time()
+    return session
+
+
+def remover_sessao(session_id: str):
+    """Remove sessao do disco"""
+    db_path = os.path.join(SESSIONS_DIR, f"{session_id}.db")
+    if os.path.exists(db_path):
+        try:
+            os.remove(db_path)
+        except Exception:
+            pass
+
+
+def limpar_sessoes_expiradas():
+    """Remove sessoes expiradas do disco"""
+    agora = time.time()
+    if not os.path.exists(SESSIONS_DIR):
+        return
+
+    removidos = 0
+    for filename in os.listdir(SESSIONS_DIR):
+        if filename.endswith(".db"):
+            db_path = os.path.join(SESSIONS_DIR, filename)
+            session_id = filename[:-3]
+            try:
+                session = AnalysisSession(session_id, db_path)
+                if agora - session.last_accessed_at > SESSION_TTL:
+                    remover_sessao(session_id)
+                    removidos += 1
+            except Exception:
+                # Se corrompido, exclui
+                try:
+                    os.remove(db_path)
+                    removidos += 1
+                except Exception:
+                    pass
+
+    if removidos > 0:
+        logger.info(f"Limpeza: {removidos} sessoes expiradas em disco removidas")

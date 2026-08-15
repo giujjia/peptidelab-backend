@@ -1,0 +1,365 @@
+import uuid
+import json
+import logging
+import pandas as pd
+from typing import Optional
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.core.sync_database import SyncSessionLocal
+from app.models.async_task import AsyncTask
+from app.services.analysis_session import obter_sessao
+
+logger = logging.getLogger(__name__)
+
+async def criar_task(
+    db: AsyncSession,
+    session_id: str,
+    sheet_a: str,
+    sheet_b: str,
+    col_key: str
+) -> str:
+    """Registra uma nova task de comparacao no banco de dados com status pending"""
+    task_id = str(uuid.uuid4())
+    payload = {
+        "sheet_a": sheet_a,
+        "sheet_b": sheet_b,
+        "col_key": col_key
+    }
+    task = AsyncTask(
+        id=task_id,
+        task_type="compare",
+        session_id=session_id,
+        status="pending",
+        payload=json.dumps(payload),
+        max_attempts=3
+    )
+    db.add(task)
+    await db.commit()
+    return task_id
+
+async def obter_status(db: AsyncSession, task_id: str) -> Optional[dict]:
+    """Recupera o status de uma task diretamente do banco de dados"""
+    task = await db.get(AsyncTask, task_id)
+    if not task:
+        return None
+    res = {
+        "status": task.status,
+        "error": task.error,
+        "nova_aba": None
+    }
+    if task.result_metadata:
+        try:
+            meta = json.loads(task.result_metadata)
+            res["nova_aba"] = meta.get("nova_aba")
+        except Exception:
+            pass
+    return res
+
+def _atualizar(task_id: str, **kwargs):
+    """Atualiza campos específicos da task salvando de volta no banco de dados (síncrono para worker)"""
+    with SyncSessionLocal() as db:
+        task = db.get(AsyncTask, task_id)
+        if task:
+            for key, val in kwargs.items():
+                if key == "nova_aba":
+                    task.result_metadata = json.dumps({"nova_aba": val})
+                elif hasattr(task, key):
+                    setattr(task, key, val)
+            db.commit()
+
+def run_compare(
+    task_id: str,
+    session_id: str,
+    sheet_a: str,
+    sheet_b: str,
+    col_key: str,
+):
+    """Realiza a interseção entre duas planilhas em background"""
+    session = obter_sessao(session_id)
+    if not session:
+        _atualizar(task_id, status="error", error="Sessao expirada ou nao encontrada")
+        return
+
+    df_a = session.sheets.get(sheet_a)
+    df_b = session.sheets.get(sheet_b)
+
+    if df_a is None:
+        _atualizar(task_id, status="error", error=f"Sheet '{sheet_a}' nao encontrada")
+        return
+    if df_b is None:
+        _atualizar(task_id, status="error", error=f"Sheet '{sheet_b}' nao encontrada")
+        return
+
+    if col_key not in df_a.columns:
+        _atualizar(task_id, status="error", error=f"Coluna '{col_key}' nao encontrada em '{sheet_a}'")
+        return
+    if col_key not in df_b.columns:
+        _atualizar(task_id, status="error", error=f"Coluna '{col_key}' nao encontrada em '{sheet_b}'")
+        return
+
+    try:
+        _atualizar(task_id, status="running")
+
+        sufixo_a = f"_{sheet_a}"
+        sufixo_b = f"_{sheet_b}"
+
+        df_resultado = pd.merge(
+            df_a,
+            df_b,
+            on=col_key,
+            how="inner",
+            suffixes=(sufixo_a, sufixo_b)
+        )
+
+        nome_base = f"intersect_{sheet_a}_{sheet_b}"
+        nome_aba = nome_base
+        contador = 1
+        while nome_aba in session.sheets:
+            nome_aba = f"{nome_base}_{contador}"
+            contador += 1
+
+        session.sheets[nome_aba] = df_resultado
+
+        _atualizar(task_id, status="done", nova_aba=nome_aba)
+        logger.info(f"Compare task {task_id} concluida — {len(df_resultado)} linhas na intersecao")
+    except Exception as e:
+        logger.error(f"Erro no compare: {e}", exc_info=True)
+        _atualizar(task_id, status="error", error=str(e))
+
+async def criar_crossval_task(
+    db: AsyncSession,
+    session_id: str,
+    sheet_a: str,
+    sheet_b: str,
+    join_keys: list,
+    score_col_a: str,
+    score_col_b: str,
+    margin_percentage: float,
+    higher_is_better: bool,
+    classification_threshold: float = 0.95
+) -> str:
+    """Registra uma task de cross-validation no banco com suporte ao limiar tau"""
+    task_id = str(uuid.uuid4())
+    payload = {
+        "sheet_a": sheet_a,
+        "sheet_b": sheet_b,
+        "join_keys": join_keys,
+        "score_col_a": score_col_a,
+        "score_col_b": score_col_b,
+        "margin_percentage": margin_percentage,
+        "higher_is_better": higher_is_better,
+        "classification_threshold": classification_threshold
+    }
+    task = AsyncTask(
+        id=task_id,
+        task_type="crossval",
+        session_id=session_id,
+        status="pending",
+        payload=json.dumps(payload),
+        max_attempts=3
+    )
+    db.add(task)
+    await db.commit()
+    return task_id
+
+def run_cross_validate(
+    task_id: str,
+    session_id: str,
+    sheet_a: str,
+    sheet_b: str,
+    join_keys: list,
+    score_col_a: str,
+    score_col_b: str,
+    margin_percentage: float,
+    higher_is_better: bool,
+    classification_threshold: float = 0.95
+):
+    """Realiza a validacao cruzada entre duas planilhas com left join na b"""
+    session = obter_sessao(session_id)
+    if not session:
+        _atualizar(task_id, status="error", error="Sessao expirada ou nao encontrada")
+        return
+
+    df_a = session.sheets.get(sheet_a)
+    df_b = session.sheets.get(sheet_b)
+
+    if df_a is None:
+        _atualizar(task_id, status="error", error=f"Sheet '{sheet_a}' nao encontrada")
+        return
+    if df_b is None:
+        _atualizar(task_id, status="error", error=f"Sheet '{sheet_b}' nao encontrada")
+        return
+
+    for key in join_keys:
+        if key not in df_a.columns:
+            _atualizar(task_id, status="error", error=f"Join key '{key}' nao encontrada em '{sheet_a}'")
+            return
+        if key not in df_b.columns:
+            _atualizar(task_id, status="error", error=f"Join key '{key}' nao encontrada em '{sheet_b}'")
+            return
+
+    if score_col_a not in df_a.columns:
+        _atualizar(task_id, status="error", error=f"Coluna de score '{score_col_a}' nao encontrada em '{sheet_a}'")
+        return
+    if score_col_b not in df_b.columns:
+        _atualizar(task_id, status="error", error=f"Coluna de score '{score_col_b}' nao encontrada em '{sheet_b}'")
+        return
+
+    try:
+        _atualizar(task_id, status="running")
+
+        # Desduplica df_b (Target) mantendo o candidato de maior score por chave de espectro
+        df_b_clean = df_b.sort_values(score_col_b, ascending=not higher_is_better).drop_duplicates(subset=join_keys, keep="first")
+
+        # Mantem tudo de df_b_clean (Rodada 2 - Variante) e traz os scores de df_a (Rodada 1 - Selvagem)
+        df_resultado = pd.merge(
+            df_b_clean,
+            df_a,
+            on=join_keys,
+            how="left",
+            suffixes=("_R2", "_R1")
+        )
+
+        # Trata as colunas de score no df_resultado
+        actual_score_b = score_col_b if score_col_b not in df_a.columns else score_col_b + "_R2"
+        actual_score_a = score_col_a if score_col_a not in df_b.columns else score_col_a + "_R1"
+        
+        if actual_score_b not in df_resultado.columns:
+            actual_score_b = score_col_b
+        if actual_score_a not in df_resultado.columns:
+            actual_score_a = score_col_a
+
+        # Preenche NaN no score de referencia (A) com 0
+        df_resultado[actual_score_a] = pd.to_numeric(df_resultado[actual_score_a], errors='coerce').fillna(0)
+        df_resultado[actual_score_b] = pd.to_numeric(df_resultado[actual_score_b], errors='coerce')
+
+        # Drop rows where target score (B) is NaN
+        df_resultado = df_resultado.dropna(subset=[actual_score_b])
+
+        # Calcula metricas exploratorias de comparacao
+        ref_series_non_zero = df_resultado[actual_score_a].replace(0, pd.NA)
+        df_resultado["Score_Difference"] = df_resultado[actual_score_b] - df_resultado[actual_score_a]
+        df_resultado["Score_Ratio"] = (df_resultado[actual_score_b] / ref_series_non_zero).fillna(0).round(4)
+        df_resultado["Score_Gain_Percent"] = (((df_resultado[actual_score_b] - df_resultado[actual_score_a]) / ref_series_non_zero) * 100).fillna(0).round(2)
+
+        if higher_is_better:
+            mask = df_resultado[actual_score_b] > df_resultado[actual_score_a] * (1 + (margin_percentage / 100))
+        else:
+            mask = df_resultado[actual_score_b] < df_resultado[actual_score_a] * (1 - (margin_percentage / 100))
+
+        if classification_threshold is not None:
+            if higher_is_better:
+                mask = mask & (df_resultado[actual_score_b] > classification_threshold)
+            else:
+                mask = mask & (df_resultado[actual_score_b] < classification_threshold)
+
+        # Suporte a filtros multicritério adicionais
+        cols_b_lower = {c.lower(): c for c in df_b.columns}
+        cols_a_lower = {c.lower(): c for c in df_a.columns}
+
+        # 0. Exclusao de re-identificacoes (PeptideSequence_MUT != PeptideSequence_WT)
+        seq_col_b = next((cols_b_lower[k] for k in ["peptidesequence", "sequence", "peptide", "seq"] if k in cols_b_lower), None)
+        seq_col_a = next((cols_a_lower[k] for k in ["peptidesequence", "sequence", "peptide", "seq"] if k in cols_a_lower), None)
+        if seq_col_b and seq_col_a:
+            col_b_s = seq_col_b if seq_col_b not in df_a.columns else seq_col_b + "_R2"
+            col_a_s = seq_col_a if seq_col_a not in df_b.columns else seq_col_a + "_R1"
+            if col_b_s in df_resultado.columns and col_a_s in df_resultado.columns:
+                mask = mask & (df_resultado[col_b_s].astype(str).str.strip().str.upper() != df_resultado[col_a_s].astype(str).str.strip().str.upper())
+
+        # 1. Checagem de Peaks Matched (MUT >= WT)
+        peak_col_b = next((cols_b_lower[k] for k in ["peaks_matched", "peaks", "peaksmatched", "matched_peaks"] if k in cols_b_lower), None)
+        peak_col_a = next((cols_a_lower[k] for k in ["peaks_matched", "peaks", "peaksmatched", "matched_peaks"] if k in cols_a_lower), None)
+        if peak_col_b and peak_col_a:
+            col_b_p = peak_col_b if peak_col_b not in df_a.columns else peak_col_b + "_R2"
+            col_a_p = peak_col_a if peak_col_a not in df_b.columns else peak_col_a + "_R1"
+            if col_b_p in df_resultado.columns and col_a_p in df_resultado.columns:
+                p_b = pd.to_numeric(df_resultado[col_b_p], errors='coerce').fillna(0)
+                p_a = pd.to_numeric(df_resultado[col_a_p], errors='coerce').fillna(0)
+                mask = mask & (p_b >= p_a)
+
+        # 2. Checagem de Erro de Massa PPM (|PPM_MUT| <= |PPM_WT|)
+        ppm_col_b = next((cols_b_lower[k] for k in ["ppm", "ppm_error", "mass_error_ppm", "error_ppm"] if k in cols_b_lower), None)
+        ppm_col_a = next((cols_a_lower[k] for k in ["ppm", "ppm_error", "mass_error_ppm", "error_ppm"] if k in cols_a_lower), None)
+        if ppm_col_b and ppm_col_a:
+            col_b_ppm = ppm_col_b if ppm_col_b not in df_a.columns else ppm_col_b + "_R2"
+            col_a_ppm = ppm_col_a if ppm_col_a not in df_b.columns else ppm_col_a + "_R1"
+            if col_b_ppm in df_resultado.columns and col_a_ppm in df_resultado.columns:
+                ppm_b = pd.to_numeric(df_resultado[col_b_ppm], errors='coerce').abs().fillna(float('inf'))
+                ppm_a = pd.to_numeric(df_resultado[col_a_ppm], errors='coerce').abs().fillna(float('inf'))
+                mask = mask & (ppm_b <= ppm_a)
+
+        # 3. Normalizacao de loci e intersecção nao vazia (Loci_MUT & Loci_WT != empty)
+        loc_col_b = next((cols_b_lower[k] for k in ["theproteinlocci", "protein_id", "locus", "proteins"] if k in cols_b_lower), None)
+        loc_col_a = next((cols_a_lower[k] for k in ["theproteinlocci", "protein_id", "locus", "proteins"] if k in cols_a_lower), None)
+        if loc_col_b and loc_col_a:
+            col_b_l = loc_col_b if loc_col_b not in df_a.columns else loc_col_b + "_R2"
+            col_a_l = loc_col_a if loc_col_a not in df_b.columns else loc_col_a + "_R1"
+            if col_b_l in df_resultado.columns and col_a_l in df_resultado.columns:
+                def parse_clean_set(val):
+                    if pd.isna(val):
+                        return set()
+                    parts = str(val).split('|')
+                    return {p.strip().split('.')[0] for p in parts if p.strip() and not p.strip().startswith(('contaminant', 'Reverse', 'decoy'))}
+
+                s_b = df_resultado[col_b_l].apply(parse_clean_set)
+                s_a = df_resultado[col_a_l].apply(parse_clean_set)
+                overlap_mask = [len(sb.intersection(sa)) > 0 if (sb and sa) else True for sb, sa in zip(s_b, s_a)]
+                mask = mask & pd.Series(overlap_mask, index=df_resultado.index)
+
+        df_filtrado = df_resultado[mask].copy()
+
+        # ID Mapping opcional
+        if session.dbpepmutref is not None:
+            db_cols_lower = {c.lower(): c for c in session.dbpepmutref.columns}
+            seq_col_db = None
+            for cand in ["peptidesequence", "sequence", "peptide", "seq"]:
+                if cand in db_cols_lower:
+                    seq_col_db = db_cols_lower[cand]
+                    break
+            
+            if seq_col_db:
+                # procura col seq no filtrado
+                res_cols_lower = {c.lower(): c for c in df_filtrado.columns}
+                seq_col_res = None
+                for cand in ["peptidesequence", "sequence", "peptide", "seq"]:
+                    if cand in res_cols_lower:
+                        seq_col_res = res_cols_lower[cand]
+                        break
+                
+                if seq_col_res:
+                    # Mapear Protein Id e SNP
+                    mapping_prot = {}
+                    mapping_snp = {}
+                    
+                    prot_col_db = None
+                    for cand in ["theproteinlocci", "protein_id", "protein", "locus", "id"]:
+                        if cand in db_cols_lower:
+                            prot_col_db = db_cols_lower[cand]
+                            break
+                            
+                    snp_col_db = None
+                    for cand in ["snpid", "snp_id", "snp"]:
+                        if cand in db_cols_lower:
+                            snp_col_db = db_cols_lower[cand]
+                            break
+                            
+                    if prot_col_db:
+                        mapping_prot = session.dbpepmutref.drop_duplicates(subset=[seq_col_db]).set_index(seq_col_db)[prot_col_db].to_dict()
+                        df_filtrado["Protein_ID_Mapped"] = df_filtrado[seq_col_res].map(mapping_prot)
+                    if snp_col_db:
+                        mapping_snp = session.dbpepmutref.drop_duplicates(subset=[seq_col_db]).set_index(seq_col_db)[snp_col_db].to_dict()
+                        df_filtrado["SNP_ID_Mapped"] = df_filtrado[seq_col_res].map(mapping_snp)
+
+        nome_base = f"crossval_{sheet_b}"
+        nome_aba = nome_base
+        contador = 1
+        while nome_aba in session.sheets:
+            nome_aba = f"{nome_base}_{contador}"
+            contador += 1
+
+        session.sheets[nome_aba] = df_filtrado
+
+        _atualizar(task_id, status="done", nova_aba=nome_aba)
+        logger.info(f"CrossVal task {task_id} concluida — {len(df_filtrado)} linhas validadas")
+    except Exception as e:
+        logger.error(f"Erro no crossval: {e}", exc_info=True)
+        _atualizar(task_id, status="error", error=str(e))

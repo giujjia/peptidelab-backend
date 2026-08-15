@@ -1,0 +1,25 @@
+venv/
+.env
+scratch/
+
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+storage/uploads/*
+storage/outputs/*
+storage/sessions/*
+!storage/uploads/.gitkeep
+!storage/outputs/.gitkeep
+!storage/sessions/.gitkeep
+
+app/data/
+*.log
+
+# Arquivos temporarios de teste locais
+test_*.fasta
+test_*.tsv
+test_*.txt
+test_*.py
+link_job.py
+*.db

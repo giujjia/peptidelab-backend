@@ -1,0 +1,103 @@
+import threading
+import logging
+
+logger = logging.getLogger(__name__)
+
+try:
+    import torch
+    import torch.nn.functional as F
+    import esm as esm_lib
+    _TORCH_AVAILABLE = True
+except ImportError:
+    _TORCH_AVAILABLE = False
+    logger.warning("torch ou fair-esm nao instalados — ESM-1v indisponivel")
+
+MAX_SEQ_LEN = 1022
+VALID_AAS = set("ACDEFGHIKLMNPQRSTVWY")
+
+_predictor_instance = None
+_predictor_lock = threading.Lock()
+
+def get_predictor() -> "ESM1vPredictor":
+    """Retorna singleton do predictor, carregando o modelo na primeira chamada"""
+    global _predictor_instance
+    if _predictor_instance is None:
+        with _predictor_lock:
+            if _predictor_instance is None:
+                _predictor_instance = ESM1vPredictor()
+    return _predictor_instance
+
+class ESM1vPredictor:
+    def __init__(self):
+        if not _TORCH_AVAILABLE:
+            raise RuntimeError("torch e fair-esm sao necessarios para o ESM-1v")
+
+        # TODO PROD: forcar 'cuda' se GPU disponivel no servidor
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        logger.info(f"Carregando ESM-1v no device: {self.device}")
+
+        # download dos pesos na primeira execucao (~1.5GB, fica em cache)
+        self.model, self.alphabet = esm_lib.pretrained.esm1v_t33_650M_UR90S_1()
+        self.model = self.model.to(self.device)
+        self.model.eval()
+        self.batch_converter = self.alphabet.get_batch_converter()
+
+        logger.info("ESM-1v carregado com sucesso")
+
+    def predict(self, sequence: str, position: int, old_aa: str, new_aa: str) -> float:
+        """
+        Calcula score de patogenicidade para uma mutacao missense.
+
+        Args:
+            sequence:  sequencia completa da proteina (uppercase, max 1022 aa)
+            position:  posicao 1-based do aminoacido mutado
+            old_aa:    aminoacido original (1 letra, uppercase)
+            new_aa:    aminoacido mutante (1 letra, uppercase)
+
+        Returns:
+            score float — negativo = deletério, positivo = neutro/ganho
+        """
+        if old_aa not in VALID_AAS:
+            raise ValueError(f"Aminoacido original invalido: '{old_aa}'")
+        if new_aa not in VALID_AAS:
+            raise ValueError(f"Aminoacido mutante invalido: '{new_aa}'")
+        if position < 1 or position > len(sequence):
+            raise ValueError(f"Posicao {position} fora do intervalo da sequencia")
+        if sequence[position - 1].upper() != old_aa:
+            raise ValueError(
+                f"old_aa '{old_aa}' nao corresponde ao aminoacido na posicao {position} "
+                f"da sequencia (encontrado: '{sequence[position - 1]}')"
+            )
+
+        # aplica janela centrada na posicao para sequencias longas (> 1022 aa)
+        if len(sequence) > MAX_SEQ_LEN:
+            crop_start = max(0, position - 512)
+            crop_end = min(len(sequence), crop_start + MAX_SEQ_LEN)
+            if crop_end - crop_start < MAX_SEQ_LEN and crop_start > 0:
+                crop_start = max(0, crop_end - MAX_SEQ_LEN)
+            
+            orig_len = len(sequence)
+            sequence = sequence[crop_start:crop_end]
+            position = position - crop_start
+            logger.warning(
+                f"Sequencia truncada de {orig_len} para {len(sequence)} aa (janela a partir do indice {crop_start})"
+            )
+
+        # mascara a posicao para o modelo predizer
+        seq_list = list(sequence)
+        seq_list[position - 1] = "<mask>"
+        masked = "".join(seq_list)
+
+        _, _, tokens = self.batch_converter([("mutacao", masked)])
+        tokens = tokens.to(self.device)
+
+        with torch.no_grad():
+            logits = self.model(tokens)["logits"]
+            log_probs = F.log_softmax(logits, dim=-1)
+
+        # token_idx = position porque o BOS ocupa indice 0
+        token_idx = position
+        wt_score = log_probs[0, token_idx, self.alphabet.get_idx(old_aa)]
+        mut_score = log_probs[0, token_idx, self.alphabet.get_idx(new_aa)]
+
+        return (mut_score - wt_score).item()

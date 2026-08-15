@@ -1,0 +1,127 @@
+import os
+import logging
+from pathlib import Path
+from dataclasses import dataclass, field
+from typing import List
+from app.models.job import Job
+
+logger = logging.getLogger(__name__)
+
+@dataclass
+class JobDeletionResult:
+    removed: List[str] = field(default_factory=list)
+    missing: List[str] = field(default_factory=list)
+    failed: List[str] = field(default_factory=list)
+    security_violations: List[str] = field(default_factory=list)
+
+    @property
+    def is_success(self) -> bool:
+        return len(self.failed) == 0 and len(self.security_violations) == 0
+
+class JobCleanupService:
+    def __init__(self, base_storage_dir: Path):
+        self.base_dir = base_storage_dir.resolve()
+
+    def get_allowed_base_dirs(self) -> List[Path]:
+        from app.core.config import settings
+        dirs = [self.base_dir]
+        prod_storage = getattr(settings, "STORAGE_DIR", "/app/storage")
+        dirs.append(Path(prod_storage).resolve())
+        test_storage = os.environ.get("TEST_STORAGE_PATH")
+        if test_storage:
+            dirs.append(Path(test_storage).resolve())
+
+        tests_dir = Path("/app/tests").resolve()
+        if tests_dir.exists():
+            dirs.append(tests_dir)
+
+        return list(set(dirs))
+
+    def is_safe_path(self, file_path: str) -> bool:
+        """
+        Valida se o caminho:
+        1. Não é nulo e não é uma URL lógica HTTP/S ou endpoint API.
+        2. Resolvido canonicamente, permanece dentro de uma raiz base autorizada.
+        3. Nenhum componente intermediário (ou final) do caminho original não resolvido é um symlink.
+        """
+        if not file_path or file_path.startswith(("http://", "https://", "/api/")):
+            return False
+
+        try:
+            path_obj = Path(file_path)
+            resolved = path_obj.resolve(strict=False)
+
+            allowed_dirs = self.get_allowed_base_dirs()
+            matched_base = None
+            for base_dir in allowed_dirs:
+                if resolved.is_relative_to(base_dir):
+                    matched_base = base_dir
+                    break
+
+            if not matched_base:
+                return False
+
+            try:
+                rel_path = path_obj.relative_to(matched_base) if path_obj.is_absolute() else path_obj
+            except ValueError:
+                rel_path = resolved.relative_to(matched_base)
+
+            curr = matched_base
+            for part in rel_path.parts:
+                curr = curr / part
+                if curr.is_symlink():
+                    logger.warning(f"Segurança: Symlink detectado no componente {curr}")
+                    return False
+
+            return True
+        except Exception as e:
+            logger.error(f"Erro ao validar segurança do caminho {file_path}: {e}")
+            return False
+
+    def delete_job_files(self, job: Job) -> JobDeletionResult:
+        """
+        Executa exclusão segura e idempotente dos arquivos do job.
+        Preserva resultado detalhado.
+        """
+        result = JobDeletionResult()
+        
+        candidate_paths = [
+            job.output_fasta_path,
+            job.output_dbf_path,
+            job.output_dbpepmutref_path,
+            job.output_inframe_path,
+            job.output_ext_path
+        ]
+        
+        if job.file_url and not job.file_url.startswith(("http://", "https://", "/api/")):
+            candidate_paths.append(job.file_url)
+
+        for p in candidate_paths:
+            if not p:
+                continue
+
+            if not self.is_safe_path(p):
+                logger.error(f"Segurança Violada: Caminho rejeitado no cleanup: {p}")
+                result.security_violations.append(p)
+                continue
+
+            path_obj = Path(p)
+            target = (self.base_dir / path_obj) if not path_obj.is_absolute() else path_obj
+
+            if not target.exists():
+                result.missing.append(p)
+                continue
+
+            if target.is_dir() or target.is_symlink():
+                result.security_violations.append(p)
+                continue
+
+            try:
+                target.unlink()
+                result.removed.append(p)
+                logger.info(f"Arquivo de job removido com sucesso: {p}")
+            except Exception as e:
+                logger.error(f"Falha de I/O ao remover arquivo {p}: {e}")
+                result.failed.append(p)
+
+        return result
