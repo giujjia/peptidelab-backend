@@ -1,12 +1,5 @@
-"""
-Script de validacao do ESM1vPredictor.
-Roda fora do Docker — execute no ambiente local com torch instalado:
-
-    pip install torch fair-esm
-    python test_esm.py
-
-Na primeira execucao faz download dos pesos (~1.5GB).
-"""
+import unittest
+from unittest.mock import MagicMock, patch
 import sys
 import os
 
@@ -14,7 +7,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.processors.esm_predictor import ESM1vPredictor
 
-# Sequencia da p53 (TP53) — proteina classica para testes de patogenicidade
 SEQ_TP53 = (
     "MEEPQSDPSVEPPLSQETFSDLWKLLPENNVLSPLPSQAMDDLMLSPDDIEQWFTEDP"
     "GPDEAPRMPEAAPPVAPAPAAPTPAAPAPAPSWPLSSSVPSQKTYQGSYGFRLGFLHSGT"
@@ -25,25 +17,55 @@ SEQ_TP53 = (
     "GSRAHSSHLKSKKGQSTSRHKKLMFKTEGPDSD"
 )
 
-print("Carregando ESM-1v (primeira vez faz download dos pesos)...")
-predictor = ESM1vPredictor()
+class TestESM1vPredictor(unittest.TestCase):
 
-casos = [
-    # (posicao, old_aa, new_aa, descricao_esperada)
-    (175, "R", "H", "R175H — mutacao deleteria classica da p53"),
-    (248, "R", "W", "R248W — mutacao deleteria classica da p53"),
-    (72, "P", "R", "P72R — polimorfismo comum, provavelmente neutro"),
-]
+    @patch("esm.pretrained.esm1v_t33_650M_UR90S_1")
+    def setUp(self, mock_load):
+        # Mock do modelo e alfabeto ESM
+        mock_model = MagicMock()
+        mock_alphabet = MagicMock()
+        mock_alphabet.get_idx.side_effect = lambda aa: ord(aa) % 35
+        
+        # Batch converter mock
+        def mock_batch_conv(data):
+            import torch
+            return ["mutacao"], ["MEEPQ"], torch.zeros((1, 200), dtype=torch.long)
+        mock_alphabet.get_batch_converter.return_value = mock_batch_conv
+        
+        # Logits mock com dimensão suficiente para posição 175
+        import torch
+        mock_model.to.return_value = mock_model
+        mock_model.return_value = {"logits": torch.randn((1, 200, 35))}
+        mock_load.return_value = (mock_model, mock_alphabet)
 
-print("\nResultados:")
-print(f"{'Mutacao':<12} {'Score':>8}  {'Interpretacao'}")
-print("-" * 50)
-for pos, old, new, desc in casos:
-    try:
-        score = predictor.predict(SEQ_TP53, pos, old, new)
-        interpretacao = "deleteria" if score < -1.0 else "neutra/benigna"
-        print(f"{old}{pos}{new:<6}  {score:>8.4f}  {interpretacao} ({desc})")
-    except Exception as e:
-        print(f"{old}{pos}{new:<6}  ERRO: {e}")
+        self.predictor = ESM1vPredictor()
 
-print("\nValidacao concluida.")
+    def test_validacao_aminoacidos_invalidos(self):
+        with self.assertRaises(ValueError) as ctx:
+            self.predictor.predict("ACDEF", 1, "Z", "A")
+        self.assertIn("Aminoacido original invalido", str(ctx.exception))
+
+        with self.assertRaises(ValueError) as ctx:
+            self.predictor.predict("ACDEF", 1, "A", "Z")
+        self.assertIn("Aminoacido mutante invalido", str(ctx.exception))
+
+    def test_validacao_posicao_fora_dos_limites(self):
+        with self.assertRaises(ValueError) as ctx:
+            self.predictor.predict("ACDEF", 0, "A", "C")
+        self.assertIn("fora do intervalo", str(ctx.exception))
+
+        with self.assertRaises(ValueError) as ctx:
+            self.predictor.predict("ACDEF", 10, "A", "C")
+        self.assertIn("fora do intervalo", str(ctx.exception))
+
+    def test_validacao_aminoacido_original_incompativel(self):
+        with self.assertRaises(ValueError) as ctx:
+            self.predictor.predict("ACDEF", 1, "C", "D")
+        self.assertIn("nao corresponde ao aminoacido", str(ctx.exception))
+
+    def test_calculo_predicao_retorna_float(self):
+        score = self.predictor.predict(SEQ_TP53, 175, "R", "H")
+        self.assertIsInstance(score, float)
+
+if __name__ == "__main__":
+    unittest.main()

@@ -168,7 +168,10 @@ def run_async_task_by_id(task_id: str):
                 col_sequence=payload_data["col_sequence"],
                 col_position=payload_data["col_position"],
                 col_old_aa=payload_data["col_old_aa"],
-                col_new_aa=payload_data["col_new_aa"]
+                col_new_aa=payload_data["col_new_aa"],
+                user_email=payload_data.get("user_email"),
+                notify_email=payload_data.get("notify_email", False),
+                job_id=payload_data.get("job_id")
             )
         elif task_type == "id_mapping":
             run_id_mapping(
