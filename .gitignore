@@ -9,9 +9,11 @@ __pycache__/
 storage/uploads/*
 storage/outputs/*
 storage/sessions/*
+storage/guest/*
 !storage/uploads/.gitkeep
 !storage/outputs/.gitkeep
 !storage/sessions/.gitkeep
+!storage/guest/.gitkeep
 
 app/data/
 *.log
@@ -23,3 +25,7 @@ test_*.txt
 test_*.py
 link_job.py
 *.db
+
+.directory
+.vscode/
+
