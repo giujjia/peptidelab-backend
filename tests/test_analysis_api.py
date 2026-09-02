@@ -7,6 +7,7 @@ os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
 os.environ["JWT_SECRET"] = "mock-secret-for-jwt-testing-12345"
 
 import sys
+import uuid
 import unittest
 from datetime import datetime, timedelta
 from fastapi.testclient import TestClient
@@ -29,6 +30,7 @@ TestSessionLocal = sessionmaker(
 class TestSprint3(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
+        os.makedirs(TEST_STORAGE, exist_ok=True)
         async with test_engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
             
@@ -264,5 +266,216 @@ class TestSprint3(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(db_user.deleted_at)
             self.assertTrue(db_user.active_status)
 
+    async def test_analysis_guest_mode_e_rotas_autenticadas(self):
+        # 1. Carregar exemplo sem autenticacao (Modo Guest) -> 200 OK
+        resp_example = self.client.post("/api/v1/analysis/load-example")
+        self.assertEqual(resp_example.status_code, 200)
+        data_ex = resp_example.json()
+        self.assertIn("session_id", data_ex)
+        session_id = data_ex["session_id"]
+
+        # 2. Acessar sheet sem autenticacao -> 200 OK
+        first_sheet = list(data_ex["sheets"].keys())[0]
+        resp_sheet = self.client.get(f"/api/v1/analysis/sheet/{session_id}/{first_sheet}")
+        self.assertEqual(resp_sheet.status_code, 200)
+
+        # 3. Rota /jobs sem autenticacao -> 200 OK com lista vazia (permite carregamento da tela para visitantes)
+        resp_jobs = self.client.get("/api/v1/analysis/jobs")
+        self.assertEqual(resp_jobs.status_code, 200)
+        self.assertEqual(resp_jobs.json(), [])
+
+        # 4. Rota /connect-job sem autenticacao -> 401 Unauthorized (obriga login)
+        resp_connect = self.client.post(
+            "/api/v1/analysis/connect-job",
+            json={"session_id": session_id, "job_id": "00000000-0000-0000-0000-000000000000"}
+        )
+        self.assertEqual(resp_connect.status_code, 401)
+
+    async def test_analysis_idor_bloqueia_acesso_anonimo_e_terceiros(self):
+        # 1. Cria usuário A e usuário B
+        from app.auth.security import create_access_token
+        async with TestSessionLocal() as db:
+            user_a = User(email="usera_idor@peptidelab.com", hashed_password="pwd", is_verified=True)
+            user_b = User(email="userb_idor@peptidelab.com", hashed_password="pwd", is_verified=True)
+            db.add_all([user_a, user_b])
+            await db.commit()
+            await db.refresh(user_a)
+            await db.refresh(user_b)
+            uid_a = str(user_a.id)
+            uid_b = str(user_b.id)
+
+        token_a = create_access_token({"sub": uid_a})
+        token_b = create_access_token({"sub": uid_b})
+
+        # 2. Usuário A carrega dados (cria sessão pertencente ao Usuário A)
+        resp_load = self.client.post(
+            "/api/v1/analysis/load-example",
+            headers={"Authorization": f"Bearer {token_a}"}
+        )
+        self.assertEqual(resp_load.status_code, 200)
+        session_id = resp_load.json()["session_id"]
+        first_sheet = list(resp_load.json()["sheets"].keys())[0]
+
+        # 3. Usuário A (dono) consegue ler a sheet -> 200
+        resp_owner = self.client.get(
+            f"/api/v1/analysis/sheet/{session_id}/{first_sheet}",
+            headers={"Authorization": f"Bearer {token_a}"}
+        )
+        self.assertEqual(resp_owner.status_code, 200)
+
+        # 4. Requisição Anônima tentando ler a sessão do Usuário A -> 404
+        resp_anon = self.client.get(f"/api/v1/analysis/sheet/{session_id}/{first_sheet}")
+        self.assertEqual(resp_anon.status_code, 404)
+
+        # 5. Usuário B tentando ler a sessão do Usuário A -> 404
+        resp_user_b = self.client.get(
+            f"/api/v1/analysis/sheet/{session_id}/{first_sheet}",
+            headers={"Authorization": f"Bearer {token_b}"}
+        )
+        self.assertEqual(resp_user_b.status_code, 404)
+
+    async def test_task_id_mapping_and_compare_authorization(self):
+        # 1. Cria usuário A e usuário B
+        from app.auth.security import create_access_token
+        async with TestSessionLocal() as db:
+            user_a = User(email="task_auth_a@peptidelab.com", hashed_password="pwd", is_verified=True)
+            user_b = User(email="task_auth_b@peptidelab.com", hashed_password="pwd", is_verified=True)
+            db.add_all([user_a, user_b])
+            await db.commit()
+            await db.refresh(user_a)
+            await db.refresh(user_b)
+            uid_a = str(user_a.id)
+            uid_b = str(user_b.id)
+
+        token_a = create_access_token({"sub": uid_a})
+        token_b = create_access_token({"sub": uid_b})
+
+        # 2. Usuário A cria sessão
+        resp_load = self.client.post(
+            "/api/v1/analysis/load-example",
+            headers={"Authorization": f"Bearer {token_a}"}
+        )
+        session_id = resp_load.json()["session_id"]
+        first_sheet = list(resp_load.json()["sheets"].keys())[0]
+
+        # 3. Usuário A inicia ID Mapping
+        from app.services.analysis_session import obter_sessao
+        sess_obj = obter_sessao(session_id, uid_a)
+        df_sheet = sess_obj.sheets.get(first_sheet)
+        col_origin = df_sheet.columns[0]
+
+        resp_map = self.client.post(
+            "/api/v1/analysis/run-id-mapping",
+            json={"session_id": session_id, "sheet_name": first_sheet, "col_origin": col_origin},
+            headers={"Authorization": f"Bearer {token_a}"}
+        )
+        self.assertEqual(resp_map.status_code, 200)
+        task_id = resp_map.json()["task_id"]
+
+        # 4. Usuário A consulta sua task -> 200
+        resp_status_a = self.client.get(
+            f"/api/v1/analysis/id-mapping-status/{task_id}",
+            headers={"Authorization": f"Bearer {token_a}"}
+        )
+        self.assertEqual(resp_status_a.status_code, 200)
+
+        # 5. Anônimo e Usuário B recebem 404
+        resp_anon = self.client.get(f"/api/v1/analysis/id-mapping-status/{task_id}")
+        self.assertEqual(resp_anon.status_code, 404)
+
+        resp_status_b = self.client.get(
+            f"/api/v1/analysis/id-mapping-status/{task_id}",
+            headers={"Authorization": f"Bearer {token_b}"}
+        )
+        self.assertEqual(resp_status_b.status_code, 404)
+
+    async def test_listar_tasks_e_carregar_job_session(self):
+        from app.auth.security import create_access_token
+        from app.models.async_task import AsyncTask
+        import tempfile
+
+        # 1. Cria usuário e job com arquivo dbpepmutref
+        job_id = uuid.uuid4()
+        temp_tsv = os.path.join(TEST_STORAGE, f"dbpepmutref_{job_id}.tsv")
+        with open(temp_tsv, "w") as f:
+            f.write("Peptide\tProteinID\tPosition\nACDEF\tNP_001\t10\n")
+
+        async with TestSessionLocal() as db:
+            user = User(email="job_session_user@peptidelab.com", hashed_password="pwd", is_verified=True)
+            db.add(user)
+            await db.commit()
+            await db.refresh(user)
+            uid = str(user.id)
+
+            job = Job(
+                id=job_id,
+                user_id=user.id,
+                mutation_type="missense",
+                input_mode="text",
+                status="COMPLETED",
+                output_dbpepmutref_path=temp_tsv
+            )
+            task = AsyncTask(
+                id="async-task-test-1",
+                task_type="esm",
+                session_id="sess-xyz",
+                user_id=uid,
+                status="done",
+                progress=50,
+                total=50
+            )
+            db.add_all([job, task])
+            await db.commit()
+
+        token = create_access_token({"sub": uid})
+
+        # 2. Testa listagem de tasks
+        resp_tasks = self.client.get(
+            "/api/v1/analysis/tasks",
+            headers={"Authorization": f"Bearer {token}"}
+        )
+        self.assertEqual(resp_tasks.status_code, 200)
+        tasks_data = resp_tasks.json()
+        self.assertEqual(len(tasks_data), 1)
+        self.assertEqual(tasks_data[0]["id"], "async-task-test-1")
+        self.assertEqual(tasks_data[0]["task_type"], "esm")
+        self.assertEqual(tasks_data[0]["status"], "done")
+
+        # 3. Testa carregar sessão a partir do job
+        resp_load = self.client.post(
+            f"/api/v1/analysis/load-job-session/{job_id}",
+            headers={"Authorization": f"Bearer {token}"}
+        )
+        self.assertEqual(resp_load.status_code, 200)
+        load_data = resp_load.json()
+        self.assertIn("session_id", load_data)
+        self.assertIn("missense_peptides", load_data["sheets"])
+        self.assertEqual(load_data["connected_job_id"], str(job_id))
+
+    async def test_load_compare_example_e_import_files(self):
+        # 1. Carrega exemplo pareado de comparacao (Rodada 1 vs Rodada 2)
+        resp_compare = self.client.post("/api/v1/analysis/load-compare-example")
+        self.assertEqual(resp_compare.status_code, 200)
+        comp_data = resp_compare.json()
+        self.assertIn("session_id", comp_data)
+        session_id = comp_data["session_id"]
+        self.assertIn("r1_scans", comp_data["sheets"])
+        self.assertIn("r2_scans", comp_data["sheets"])
+
+        # 2. Testa importação dinâmica de novo arquivo CSV na sessão existente
+        csv_content = b"Peptide,Score,Condition\nLTESTPEP,3.5,Treated\n"
+        resp_import = self.client.post(
+            "/api/v1/analysis/import-files",
+            data={"session_id": session_id},
+            files=[("files", ("extra_round.csv", csv_content, "text/csv"))]
+        )
+        self.assertEqual(resp_import.status_code, 200)
+        import_data = resp_import.json()
+        self.assertIn("extra_round_data", import_data["sheets"])
+        self.assertIn("extra_round_data", import_data["new_sheets"])
+
 if __name__ == "__main__":
     unittest.main()
+
+
+
