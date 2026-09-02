@@ -15,7 +15,8 @@ async def criar_task(
     session_id: str,
     sheet_a: str,
     sheet_b: str,
-    col_key: str
+    col_key: str,
+    user_id: Optional[str] = None,
 ) -> str:
     """Registra uma nova task de comparacao no banco de dados com status pending"""
     task_id = str(uuid.uuid4())
@@ -26,6 +27,7 @@ async def criar_task(
     }
     task = AsyncTask(
         id=task_id,
+        user_id=user_id,
         task_type="compare",
         session_id=session_id,
         status="pending",
@@ -36,10 +38,12 @@ async def criar_task(
     await db.commit()
     return task_id
 
-async def obter_status(db: AsyncSession, task_id: str) -> Optional[dict]:
-    """Recupera o status de uma task diretamente do banco de dados"""
+async def obter_status(db: AsyncSession, task_id: str, user_id: Optional[str] = None) -> Optional[dict]:
+    """Recupera o status de uma task diretamente do banco de dados com validação de ownership"""
     task = await db.get(AsyncTask, task_id)
     if not task:
+        return None
+    if task.user_id and task.user_id != user_id:
         return None
     res = {
         "status": task.status,
@@ -135,7 +139,8 @@ async def criar_crossval_task(
     score_col_b: str,
     margin_percentage: float,
     higher_is_better: bool,
-    classification_threshold: float = 0.95
+    classification_threshold: float = 0.95,
+    user_id: Optional[str] = None,
 ) -> str:
     """Registra uma task de cross-validation no banco com suporte ao limiar tau"""
     task_id = str(uuid.uuid4())
@@ -151,6 +156,7 @@ async def criar_crossval_task(
     }
     task = AsyncTask(
         id=task_id,
+        user_id=user_id,
         task_type="crossval",
         session_id=session_id,
         status="pending",

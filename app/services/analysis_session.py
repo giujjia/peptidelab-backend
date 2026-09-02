@@ -23,7 +23,7 @@ SESSION_TTL = 1800
 
 class DiskSheetsCache(collections.abc.MutableMapping):
     def __init__(self, db_path: str):
-        from app.repositories.session_store import SessionStore
+        from app.services.session_store import SessionStore
         self.store = SessionStore(db_path)
 
     def __getitem__(self, key: str):
@@ -51,7 +51,7 @@ class AnalysisSession:
     """Sessao em disco para dados de uma analise"""
 
     def __init__(self, session_id: str, db_path: str):
-        from app.repositories.session_store import SessionStore
+        from app.services.session_store import SessionStore
         self.session_id = session_id
         self.db_path = db_path
         self.store = SessionStore(db_path)
@@ -172,7 +172,7 @@ def obter_sessao(session_id: str, user_id: Optional[str] = None) -> Optional[Ana
         remover_sessao(session_id)
         return None
 
-    if user_id is not None and session.user_id != user_id:
+    if session.user_id is not None and session.user_id != user_id:
         return None
 
     session.last_accessed_at = time.time()

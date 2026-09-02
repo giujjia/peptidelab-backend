@@ -9,6 +9,7 @@ class AsyncTask(Base):
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     task_type = Column(String, nullable=False)
     session_id = Column(String, index=True, nullable=False)
+    user_id = Column(String, index=True, nullable=True)
     status = Column(String, default="pending", nullable=False)
     
     progress = Column(Integer, default=0, nullable=False)

@@ -99,6 +99,14 @@ async def create_job(
             raise HTTPException(status_code=400, detail="File is required when input_mode is 'file'")
         try:
             file_url = await save_upload_file(file)
+            uploaded_size = os.path.getsize(file_url) if os.path.exists(file_url) else 0
+            if usage + uploaded_size > settings.USER_STORAGE_QUOTA:
+                if os.path.exists(file_url):
+                    os.remove(file_url)
+                raise HTTPException(
+                    status_code=400,
+                    detail="Cota de armazenamento excedida (200 MB). Por favor, exclua um job antigo para liberar espaço. Nota: Todos os arquivos de resultados são mantidos por até 60 dias."
+                )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 

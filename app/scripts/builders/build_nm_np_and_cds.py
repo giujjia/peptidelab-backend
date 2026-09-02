@@ -235,23 +235,28 @@ def main() -> None:
         logging.error("Falha ao obter lista de arquivos: %s", exc)
         return
 
-    for fname in files_to_download:
-        download_file(fname)
+    try:
+        for fname in files_to_download:
+            download_file(fname)
 
-    all_results: List[Tuple[str, str, int, int, str]] = []
-    gbff_files = [
-        os.path.join(DOWNLOAD_DIR, fname)
-        for fname in files_to_download
-        if os.path.exists(os.path.join(DOWNLOAD_DIR, fname))
-    ]
+        all_results: List[Tuple[str, str, int, int, str]] = []
+        gbff_files = [
+            os.path.join(DOWNLOAD_DIR, fname)
+            for fname in files_to_download
+            if os.path.exists(os.path.join(DOWNLOAD_DIR, fname))
+        ]
 
-    for gbff in gbff_files:
-        all_results.extend(parse_gbff(gbff))
+        for gbff in gbff_files:
+            all_results.extend(parse_gbff(gbff))
 
-    escrever_nm_cds(all_results)
-    escrever_nm_np(all_results)
-
-    logging.info("Processo concluido")
+        escrever_nm_cds(all_results)
+        escrever_nm_np(all_results)
+        logging.info("Processo concluido")
+    finally:
+        if os.path.exists(DOWNLOAD_DIR):
+            logging.info("Limpando diretório temporário de downloads: %s", DOWNLOAD_DIR)
+            import shutil
+            shutil.rmtree(DOWNLOAD_DIR, ignore_errors=True)
 
 if __name__ == "__main__":
     main()

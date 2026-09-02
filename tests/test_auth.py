@@ -3,7 +3,7 @@ import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from fastapi.testclient import TestClient
-from sqlalchemy import select, update
+from sqlalchemy import select, update, delete
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker
 from unittest.mock import patch
@@ -18,6 +18,7 @@ from app.models.user import User
 from app.models.session import Session
 from app.models.password_reset import PasswordReset
 from app.models.email_verification import EmailVerification
+from app.models.email_rate_limit import EmailRateLimit
 from app.services.email_service import enviar_email
 import hashlib
 
@@ -61,7 +62,7 @@ class TestAuthAndEmailVerificationFull(unittest.IsolatedAsyncioTestCase):
         data = resp.json()
         self.assertFalse(data["is_verified"])
         mock_email.assert_called_once()
-        self.assertEqual(mock_email.call_args[0][0], "cad1@peptidelab.com")
+        self.assertEqual(mock_email.call_args[0][1], "cad1@peptidelab.com")
 
     # 2. Login antes da confirmação é bloqueado (HTTP 403)
     @patch("app.api.routes.auth.enviar_email_verificacao")
@@ -177,15 +178,26 @@ class TestAuthAndEmailVerificationFull(unittest.IsolatedAsyncioTestCase):
         async with TestSessionLocal() as session:
             res = await session.execute(select(User).where(User.email == "inval_resend@peptidelab.com"))
             user = res.scalars().first()
-            session.add(EmailVerification(
-                token_hash=t_old_hash,
-                user_id=user.id,
-                expires_at=datetime.now(timezone.utc) + timedelta(hours=24)
-            ))
+            user.is_verified = False
+            session.add(user)
+
+            res_v = await session.execute(select(EmailVerification).where(EmailVerification.user_id == user.id))
+            verif = res_v.scalars().first()
+            if verif:
+                verif.token_hash = t_old_hash
+                session.add(verif)
+            else:
+                session.add(EmailVerification(
+                    token_hash=t_old_hash,
+                    user_id=user.id,
+                    expires_at=datetime.now(timezone.utc) + timedelta(hours=24)
+                ))
+            await session.execute(delete(EmailRateLimit))
             await session.commit()
 
         # Resend chamado
-        self.client.post("/api/v1/auth/resend-verification", json={"email": "inval_resend@peptidelab.com"})
+        resp_resend = self.client.post("/api/v1/auth/resend-verification", json={"email": "inval_resend@peptidelab.com"})
+        self.assertEqual(resp_resend.status_code, 200)
 
         # Tentar usar token antigo deve falhar com 400
         resp_old = self.client.post("/api/v1/auth/verify-email", json={"token": t_old})
@@ -214,6 +226,11 @@ class TestAuthAndEmailVerificationFull(unittest.IsolatedAsyncioTestCase):
     # 10. Resend possui rate limiting (1 a cada 2 min)
     @patch("app.api.routes.auth.enviar_email_verificacao")
     async def test_resend_rate_limiting(self, mock_email):
+        async with TestSessionLocal() as session:
+            user = User(email="rl_resend@peptidelab.com", hashed_password="pwd", is_verified=False)
+            session.add(user)
+            await session.commit()
+
         # 1ª chamada OK
         resp1 = self.client.post("/api/v1/auth/resend-verification", json={"email": "rl_resend@peptidelab.com"})
         self.assertEqual(resp1.status_code, 200)
@@ -279,19 +296,48 @@ class TestAuthAndEmailVerificationFull(unittest.IsolatedAsyncioTestCase):
         resp2 = self.client.post("/api/v1/auth/reset-password", json={"token": t_raw, "new_password": "newpassword456"})
         self.assertEqual(resp2.status_code, 400)
 
-    # 14. Tratamento de falha no serviço SMTP
-    @patch("smtplib.SMTP")
-    async def test_tratamento_falha_servico_smtp(self, mock_smtp):
-        # Configurar SMTP temporariamente para simular tentativa real com erro
-        original_host = settings.SMTP_HOST
-        original_user = settings.SMTP_USER
-        settings.SMTP_HOST = "127.0.0.1"
-        settings.SMTP_USER = "user_teste"
-
-        try:
-            mock_smtp.side_effect = Exception("SMTP Connection Timeout")
-            resultado = enviar_email("test@example.com", "Assunto", "<p>Teste</p>")
+    # 14. Tratamento de falha no serviço de envio de email
+    @patch("app.services.email_service.enviar_email_resend_api")
+    async def test_tratamento_falha_servico_smtp(self, mock_resend):
+        mock_resend.return_value = False
+        async with TestSessionLocal() as session:
+            resultado = await enviar_email(session, "test@example.com", "Assunto", "<p>Teste</p>")
             self.assertFalse(resultado)
-        finally:
-            settings.SMTP_HOST = original_host
-            settings.SMTP_USER = original_user
+
+    # 15. Proteção de rota /admin/email-usage contra anônimos e usuários não-admin
+    async def test_admin_email_usage_seguranca(self):
+        # 15a. Anônimo recebe 401/403
+        resp_anon = self.client.get("/api/v1/auth/admin/email-usage")
+        self.assertIn(resp_anon.status_code, (401, 403))
+
+        # 15b. Usuário comum (role='user') recebe 403
+        async with TestSessionLocal() as session:
+            u_common = User(email="common_user@peptidelab.com", hashed_password="pwd", is_verified=True, role="user")
+            u_admin = User(email="admin_user@peptidelab.com", hashed_password="pwd", is_verified=True, role="admin")
+            session.add(u_common)
+            session.add(u_admin)
+            await session.commit()
+            await session.refresh(u_common)
+            await session.refresh(u_admin)
+            common_id = str(u_common.id)
+            admin_id = str(u_admin.id)
+
+        from app.auth.security import create_access_token
+        token_common = create_access_token({"sub": common_id})
+        token_admin = create_access_token({"sub": admin_id})
+
+        resp_common = self.client.get(
+            "/api/v1/auth/admin/email-usage",
+            headers={"Authorization": f"Bearer {token_common}"}
+        )
+        self.assertEqual(resp_common.status_code, 403)
+        self.assertIn("Acesso restrito a administradores", resp_common.json().get("detail", ""))
+
+        # 15c. Usuário admin (role='admin') recebe 200
+        resp_admin = self.client.get(
+            "/api/v1/auth/admin/email-usage",
+            headers={"Authorization": f"Bearer {token_admin}"}
+        )
+        self.assertEqual(resp_admin.status_code, 200)
+        self.assertIn("sent_count", resp_admin.json())
+

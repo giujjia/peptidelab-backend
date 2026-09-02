@@ -22,7 +22,8 @@ async def criar_task(
     session_id: str,
     sheet_name: str,
     col_origin: str,
-    total_rows: int
+    total_rows: int,
+    user_id: Optional[str] = None,
 ) -> str:
     """Registra uma nova task de ID Mapping no banco de dados com status pending"""
     task_id = str(uuid.uuid4())
@@ -32,6 +33,7 @@ async def criar_task(
     }
     task = AsyncTask(
         id=task_id,
+        user_id=user_id,
         task_type="id_mapping",
         session_id=session_id,
         status="pending",
@@ -43,10 +45,12 @@ async def criar_task(
     await db.commit()
     return task_id
 
-async def obter_status(db: AsyncSession, task_id: str) -> Optional[dict]:
-    """Recupera o status de uma task diretamente do banco de dados"""
+async def obter_status(db: AsyncSession, task_id: str, user_id: Optional[str] = None) -> Optional[dict]:
+    """Recupera o status de uma task diretamente do banco de dados com validação de ownership"""
     task = await db.get(AsyncTask, task_id)
     if not task:
+        return None
+    if task.user_id and task.user_id != user_id:
         return None
     return {
         "status": task.status,

@@ -8,11 +8,14 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from app.core.database import Base
 from app.models.user import User
+from app.models.session import Session
+from app.models.email_verification import EmailVerification
+from app.models.password_reset import PasswordReset
 from app.models.job import Job, JobStatus
 from app.models.async_task import AsyncTask
 from app.schemas.job import MutationType
 from app.worker.job_runner import run_job_by_id, run_async_task_by_id
-from app.worker.maintenance import reap_stuck_tasks
+from app.worker.maintenance import reap_stuck_tasks, run_purge_deleted_accounts
 
 TEST_DB_URL = "sqlite:///test_worker_sync.db"
 TEST_STORAGE = os.path.abspath(os.path.join(os.path.dirname(__file__), "test_storage_worker"))
@@ -122,7 +125,10 @@ class TestSprint4Worker(unittest.TestCase):
             col_sequence="seq",
             col_position="pos",
             col_old_aa="old",
-            col_new_aa="new"
+            col_new_aa="new",
+            user_email=None,
+            notify_email=False,
+            job_id=None
         )
 
     @patch("app.worker.maintenance.SyncSessionLocal")
@@ -212,3 +218,77 @@ class TestSprint4Worker(unittest.TestCase):
             
             self.assertEqual(updated_task.status, "error")
             self.assertIn("Excesso de tentativas", updated_task.error)
+
+    @patch("app.worker.maintenance.SyncSessionLocal")
+    def test_purge_deleted_accounts_with_related_records(self, mock_sync_session):
+        mock_sync_session.return_value = self.SessionLocal()
+
+        now_utc = datetime.utcnow()
+        # 1. Cria usuário soft-deleted há mais de 60 dias
+        with self.SessionLocal() as db:
+            user_exp = User(
+                email="purge_me@peptidelab.com",
+                hashed_password="pwd",
+                deleted_at=now_utc - timedelta(days=65)
+            )
+            user_active = User(
+                email="keep_me@peptidelab.com",
+                hashed_password="pwd",
+                deleted_at=now_utc - timedelta(days=30)
+            )
+            db.add(user_exp)
+            db.add(user_active)
+            db.commit()
+            db.refresh(user_exp)
+            db.refresh(user_active)
+            exp_id = user_exp.id
+            active_id = user_active.id
+
+            # Insere registros filhos vinculados ao usuário expirado
+            job_exp_id = uuid.uuid4()
+            sess_exp_id = uuid.uuid4()
+            verif_exp_id = uuid.uuid4()
+            pwd_exp_id = uuid.uuid4()
+
+            job_exp = Job(
+                id=job_exp_id,
+                user_id=exp_id,
+                mutation_type="missense",
+                input_mode="text",
+                status=JobStatus.COMPLETED
+            )
+            sess_exp = Session(
+                id=sess_exp_id,
+                token_hash="sess_hash_1",
+                user_id=exp_id,
+                expires_at=now_utc + timedelta(days=1)
+            )
+            verif_exp = EmailVerification(
+                id=verif_exp_id,
+                token_hash="verif_hash_1",
+                user_id=exp_id,
+                expires_at=now_utc + timedelta(days=1)
+            )
+            pwd_exp = PasswordReset(
+                id=pwd_exp_id,
+                token_hash="pwd_hash_1",
+                user_id=exp_id,
+                expires_at=now_utc + timedelta(minutes=15)
+            )
+            db.add_all([job_exp, sess_exp, verif_exp, pwd_exp])
+            db.commit()
+
+        # 2. Executa a rotina de expurgo
+        run_purge_deleted_accounts()
+
+        # 3. Valida que o usuário expirado e todas as suas tabelas filhas foram removidos
+        with self.SessionLocal() as db:
+            self.assertIsNone(db.get(User, exp_id))
+            self.assertIsNone(db.get(Job, job_exp_id))
+            self.assertIsNone(db.get(Session, sess_exp_id))
+            self.assertIsNone(db.get(EmailVerification, verif_exp_id))
+            self.assertIsNone(db.get(PasswordReset, pwd_exp_id))
+
+            # Valida que o usuário com 30 dias de soft-delete foi preservado
+            self.assertIsNotNone(db.get(User, active_id))
+

@@ -4,6 +4,7 @@ from app.core.config import settings
 from app.api.routes import health, jobs, analysis, auth, processor
 from app.core.database import engine, Base
 from app.auth.security import get_current_user_id
+import asyncio
 import contextlib
 import logging
 
@@ -11,14 +12,21 @@ logger = logging.getLogger(__name__)
 
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: create tables
+    # Startup: create tables with retry
     logger.info("Attempting to connect to database to create tables...")
-    try:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-            logger.info("Tables verified/created successfully!")
-    except Exception as e:
-        logger.error(f"Error connecting to DB: {e}")
+    max_retries = 15
+    for attempt in range(1, max_retries + 1):
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+                logger.info("Tables verified/created successfully!")
+                break
+        except Exception as e:
+            if attempt == max_retries:
+                logger.error(f"Fatal error connecting to DB after {max_retries} attempts: {e}")
+                raise
+            logger.warning(f"Database not ready yet (attempt {attempt}/{max_retries}): {e}. Retrying in 2s...")
+            await asyncio.sleep(2)
     yield
     # Shutdown
     await engine.dispose()

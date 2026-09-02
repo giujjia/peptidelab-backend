@@ -118,13 +118,21 @@ def concatenar_fastas(caminhos_arquivos: List[str]) -> None:
             total_arquivos += 1
 
             try:
+                keep = False
                 with gzip.open(caminho, "rt", encoding="utf-8", errors="replace") as entrada:
                     for linha in entrada:
-                        saida.write(linha)
                         if linha.startswith(">"):
-                            total_sequencias += 1
+                            header = linha[1:].strip().split()[0]
+                            if header.startswith("NM_") or header.startswith("XM_"):
+                                keep = True
+                                total_sequencias += 1
+                                saida.write(linha)
+                            else:
+                                keep = False
+                        elif keep:
+                            saida.write(linha)
 
-                logging.info("Arquivo %s concatenado", os.path.basename(caminho))
+                logging.info("Arquivo %s concatenado (apenas NM_ e XM_)", os.path.basename(caminho))
 
             except Exception as erro:
                 logging.error(
@@ -150,14 +158,18 @@ def main() -> None:
         return
 
     caminhos_locais = []
+    try:
+        for nome_arquivo in arquivos_rna:
+            caminho = baixar_se_necessario(nome_arquivo)
+            caminhos_locais.append(caminho)
 
-    for nome_arquivo in arquivos_rna:
-        caminho = baixar_se_necessario(nome_arquivo)
-        caminhos_locais.append(caminho)
-
-    concatenar_fastas(caminhos_locais)
-
-    logging.info("Processo finalizado com sucesso")
+        concatenar_fastas(caminhos_locais)
+        logging.info("Processo finalizado com sucesso")
+    finally:
+        if os.path.exists(PASTA_DADOS):
+            logging.info("Limpando diretório temporário de downloads: %s", PASTA_DADOS)
+            import shutil
+            shutil.rmtree(PASTA_DADOS, ignore_errors=True)
 
 if __name__ == "__main__":
     main()

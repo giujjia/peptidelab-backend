@@ -1,14 +1,22 @@
 import os
+import shutil
 import logging
 from datetime import datetime, timedelta, timezone
-from sqlalchemy import select
+from sqlalchemy import select, delete
 from app.core.sync_database import SyncSessionLocal
 from app.models.job import Job, JobStatus
 from app.models.user import User
+from app.models.session import Session
+from app.models.email_verification import EmailVerification
+from app.models.password_reset import PasswordReset
 from app.models.async_task import AsyncTask
 from app.services.analysis_session import limpar_sessoes_expiradas
+from app.services.job_lifecycle import JobLifecycleService
 
 logger = logging.getLogger(__name__)
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+STORAGE_PATH = os.environ.get("TEST_STORAGE_PATH", os.path.join(PROJECT_ROOT, "storage"))
 
 def reap_stuck_tasks():
     """Identifica e destrava ou falha tarefas que pararam de atualizar heartbeat"""
@@ -54,15 +62,99 @@ def reap_stuck_tasks():
         db.commit()
 
 def run_sessions_cleanup():
-    """Remove arquivos SQLite de sessões locais expiradas"""
+    """Remove arquivos SQLite de sessões locais expiradas (inatividade > 24h)"""
     try:
-        logger.info("Maintenance: iniciando limpeza de sessoes expiradas")
+        logger.info("Maintenance: iniciando limpeza de sessões analíticas expiradas")
         limpar_sessoes_expiradas()
     except Exception as e:
-        logger.error(f"Maintenance: erro ao limpar sessoes expiradas: {e}")
+        logger.error(f"Maintenance: erro ao limpar sessões expiradas: {e}")
+
+def cleanup_stale_guest_dirs():
+    """Remove diretórios temporários na pasta guest criados há mais de 1 hora"""
+    guest_base = os.path.join(STORAGE_PATH, "guest")
+    if not os.path.exists(guest_base):
+        return
+
+    limite_tempo = datetime.now().timestamp() - 3600  # 1 hora
+    removidos = 0
+    try:
+        for entry in os.scandir(guest_base):
+            if entry.is_dir():
+                try:
+                    if entry.stat().st_mtime < limite_tempo:
+                        shutil.rmtree(entry.path, ignore_errors=True)
+                        removidos += 1
+                except Exception as dir_err:
+                    logger.warning(f"Falha ao remover pasta guest órfã {entry.path}: {dir_err}")
+        if removidos > 0:
+            logger.info(f"Maintenance Guest GC: {removidos} pastas temporárias/guest antigas removidas.")
+    except Exception as e:
+        logger.error(f"Maintenance: erro na varredura de pastas guest: {e}")
+
+def cleanup_orphan_uploads():
+    """Varre uploads/ e remove arquivos órfãos sem Job associado criados há mais de 24 horas"""
+    uploads_base = os.path.join(STORAGE_PATH, "uploads")
+    if not os.path.exists(uploads_base):
+        return
+
+    limite_tempo = datetime.now().timestamp() - 86400  # 24 horas
+    with SyncSessionLocal() as db:
+        stmt = select(Job.file_url).where(Job.file_url.isnot(None))
+        active_urls = set(db.execute(stmt).scalars().all())
+
+    removidos = 0
+    try:
+        for root, _, files in os.walk(uploads_base):
+            for file_name in files:
+                file_path = os.path.join(root, file_name)
+                try:
+                    stat = os.stat(file_path)
+                    if stat.st_mtime < limite_tempo and file_path not in active_urls:
+                        os.remove(file_path)
+                        removidos += 1
+                except Exception:
+                    pass
+        if removidos > 0:
+            logger.info(f"Maintenance Uploads GC: {removidos} arquivos de upload órfãos removidos.")
+    except Exception as e:
+        logger.error(f"Maintenance: erro no expurgo de uploads órfãos: {e}")
+
+def run_purge_failed_jobs(days: int = 7):
+    """Remove arquivos e expurga do banco jobs marcados como FAILED há mais de X dias"""
+    limite = datetime.now(timezone.utc) - timedelta(days=days)
+    with SyncSessionLocal() as db:
+        stmt = select(Job).where(Job.status == JobStatus.FAILED, Job.created_at < limite)
+        failed_jobs = db.execute(stmt).scalars().all()
+        removidos = 0
+        for job in failed_jobs:
+            paths = [
+                job.file_url,
+                job.output_fasta_path,
+                job.output_dbf_path,
+                job.output_dbpepmutref_path,
+                job.output_inframe_path,
+                job.output_ext_path
+            ]
+            for path in paths:
+                if path and os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except Exception:
+                        pass
+            db.delete(job)
+            removidos += 1
+        db.commit()
+        if removidos > 0:
+            logger.info(f"Maintenance Failed Jobs Purge: {removidos} jobs com falha expurgados.")
+
+def run_purge_old_jobs(days: int = 60):
+    """Remove fisicamente arquivos e deleta jobs criados há 60+ dias via JobLifecycleService"""
+    with SyncSessionLocal() as db:
+        expurgados = JobLifecycleService.purge_expired_jobs_sync(db, days=days)
+        logger.info(f"Maintenance Job Purge concluído: {expurgados} jobs expurgados.")
 
 def run_purge_deleted_accounts():
-    """Remove fisicamente arquivos e deleta permanentemente usuarios soft-deleted ha 60+ dias"""
+    """Remove fisicamente arquivos e deleta permanentemente usuários soft-deleted há 60+ dias"""
     limite = datetime.now(timezone.utc) - timedelta(days=60)
     logger.info(f"Maintenance Purge: verificando contas deletadas antes de {limite}")
     
@@ -71,10 +163,11 @@ def run_purge_deleted_accounts():
         usuarios = db.execute(stmt_users).scalars().all()
         
         for user in usuarios:
-            logger.info(f"Maintenance Purge: expurgando usuario {user.id} ({user.email})")
+            logger.info(f"Maintenance Purge: expurgando usuário {user.id} ({user.email})")
+            
+            # 1. Remover arquivos físicos e registros de Jobs
             stmt_jobs = select(Job).where(Job.user_id == user.id)
             jobs = db.execute(stmt_jobs).scalars().all()
-            
             for job in jobs:
                 paths = [
                     job.file_url,
@@ -92,15 +185,36 @@ def run_purge_deleted_accounts():
                         except Exception as file_err:
                             logger.warning(f"Maintenance Purge: falha ao remover {path}: {file_err}")
                 db.delete(job)
-                
+            
+            # 2. Remover diretório de storage exclusivo do usuário se existir
+            user_dir = os.path.join(STORAGE_PATH, "users", str(user.id))
+            if os.path.exists(user_dir):
+                try:
+                    shutil.rmtree(user_dir)
+                    logger.info(f"Maintenance Purge: pasta de usuário removida {user_dir}")
+                except Exception as dir_err:
+                    logger.warning(f"Maintenance Purge: falha ao remover pasta {user_dir}: {dir_err}")
+
+            # 3. Remover registros dependentes em tabelas filhas (evita ForeignKeyViolation)
+            db.execute(delete(Session).where(Session.user_id == user.id))
+            db.execute(delete(EmailVerification).where(EmailVerification.user_id == user.id))
+            db.execute(delete(PasswordReset).where(PasswordReset.user_id == user.id))
+
+            # 4. Deletar permanentemente o usuário
             db.delete(user)
             
         db.commit()
     logger.info("Maintenance Purge: finalizado")
 
-def run_purge_old_jobs():
-    """Remove fisicamente arquivos e deleta jobs criados ha 60+ dias via JobLifecycleService"""
-    from app.services.job_lifecycle import JobLifecycleService
-    with SyncSessionLocal() as db:
-        expurgados = JobLifecycleService.purge_expired_jobs_sync(db, days=60)
-        logger.info(f"Maintenance Job Purge concluído: {expurgados} jobs expurgados.")
+def check_storage_health_and_alert():
+    """Verifica a utilização do disco e emite alertas se passar de 80%"""
+    try:
+        total, used, free = shutil.disk_usage(STORAGE_PATH if os.path.exists(STORAGE_PATH) else "/")
+        percent_used = (used / total) * 100
+        logger.info(f"Storage Health: {percent_used:.1f}% usado ({used // (1024*1024)} MB / {total // (1024*1024)} MB). Livre: {free // (1024*1024)} MB")
+        if percent_used >= 80.0:
+            logger.warning(f"ALERTA CRÍTICO DE ARMAZENAMENTO: Disco em {percent_used:.1f}%! Executando limpezas emergenciais...")
+            cleanup_stale_guest_dirs()
+            run_sessions_cleanup()
+    except Exception as e:
+        logger.error(f"Erro ao checar status de armazenamento: {e}")

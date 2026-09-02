@@ -117,3 +117,28 @@ async def get_current_user_id(
         )
 
     return user.id
+
+
+security_optional = HTTPBearer(auto_error=False)
+
+async def get_optional_user_id(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_optional),
+    db: AsyncSession = Depends(get_db)
+) -> Optional[uuid.UUID]:
+    """Retorna o ID do usuário se autenticado, ou None para modo visitante/guest"""
+    if not credentials:
+        return None
+    token = credentials.credentials
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        user_id = payload.get("sub")
+        if not user_id:
+            return None
+        user_uuid = uuid.UUID(user_id)
+        result = await db.execute(select(User).where(User.id == user_uuid))
+        user = result.scalars().first()
+        if not user or not user.active_status or user.deleted_at is not None:
+            return None
+        return user.id
+    except Exception:
+        return None

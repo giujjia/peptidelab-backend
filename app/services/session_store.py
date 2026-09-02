@@ -86,16 +86,18 @@ class SessionStore:
     def deletar_aba(self, original_name: str):
         chave = original_name.lower()
         mapeamento = self.obter_mapeamento()
-        if chave in mapeamento["original_to_safe"]:
-            tabela_segura = mapeamento["original_to_safe"][chave]["safe_table"]
-            conexao = self.obter_conexao()
-            try:
-                conexao.execute(f'DROP TABLE IF EXISTS "{tabela_segura}"')
-                conexao.commit()
-            finally:
-                conexao.close()
-            del mapeamento["original_to_safe"][chave]
-            self.gravar_metadata("sheet_mapping", mapeamento)
+        if chave not in mapeamento["original_to_safe"]:
+            return
+        info = mapeamento["original_to_safe"][chave]
+        tabela_segura = info["safe_table"]
+        conexao = self.obter_conexao()
+        try:
+            conexao.execute(f'DROP TABLE IF EXISTS "{tabela_segura}"')
+            conexao.commit()
+        finally:
+            conexao.close()
+        del mapeamento["original_to_safe"][chave]
+        self.gravar_metadata("sheet_mapping", mapeamento)
 
     def listar_abas(self) -> List[str]:
         mapeamento = self.obter_mapeamento()

@@ -99,12 +99,20 @@ def concatenate_proteins(file_paths: List[str]) -> None:
         for gz_path in file_paths:
             count_files += 1
             try:
+                keep = False
                 with gzip.open(gz_path, "rt", encoding="utf-8", errors="replace") as gz_f:
                     for line in gz_f:
-                        out_f.write(line)
                         if line.startswith(">"):
-                            count_sequences += 1
-                logging.info("Arquivo %s concatenado.", os.path.basename(gz_path))
+                            header = line[1:].strip().split()[0]
+                            if header.startswith("NP_") or header.startswith("XP_") or header.startswith("YP_"):
+                                keep = True
+                                count_sequences += 1
+                                out_f.write(line)
+                            else:
+                                keep = False
+                        elif keep:
+                            out_f.write(line)
+                logging.info("Arquivo %s concatenado (apenas NP_, XP_ e YP_).", os.path.basename(gz_path))
             except Exception as exc:
                 logging.error(
                     "Erro ao concatenar arquivo %s: %s", os.path.basename(gz_path), exc
@@ -125,12 +133,18 @@ def main() -> None:
         return
     # Download de cada arquivo
     local_files = []
-    for fname in protein_files:
-        local_path = download_if_needed(fname)
-        local_files.append(local_path)
+    try:
+        for fname in protein_files:
+            local_path = download_if_needed(fname)
+            local_files.append(local_path)
 
-    concatenate_proteins(local_files)
-    logging.info("Processo concluído com sucesso.")
+        concatenate_proteins(local_files)
+        logging.info("Processo concluído com sucesso.")
+    finally:
+        if os.path.exists(DATA_DIR):
+            logging.info("Limpando diretório temporário de downloads: %s", DATA_DIR)
+            import shutil
+            shutil.rmtree(DATA_DIR, ignore_errors=True)
 
 if __name__ == "__main__":
     main()
