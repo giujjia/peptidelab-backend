@@ -44,70 +44,68 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     encoded_jwt = jwt.encode(to_encode, JWT_SECRET, algorithm=JWT_ALGORITHM)
     return encoded_jwt
 
-async def get_current_user_id(
-    credentials: HTTPAuthorizationCredentials = Depends(security),
-    db: AsyncSession = Depends(get_db)
-) -> uuid.UUID:
-    token = credentials.credentials
+def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _nao_autorizado(detalhe: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=detalhe,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+async def _usuario_do_token(token: str, db: AsyncSession) -> User:
+    """Valida token e sessao persistida e retorna o usuario ativo
+
+    Mesma regra para rotas obrigatorias e opcionais: o token precisa ter sid de
+    uma sessao existente, do mesmo usuario, com o mesmo hash, nao revogada e
+    nao expirada. Falhas de banco propagam em vez de virar visitante
+    """
+    from app.models.session import Session
+
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-        user_id = payload.get("sub")
-        if not user_id:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Token invalido: campo sub ausente",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
     except jwt.ExpiredSignatureError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token expirado",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        raise _nao_autorizado("Token expirado")
     except jwt.InvalidTokenError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token invalido",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        raise _nao_autorizado("Token invalido")
 
     try:
-        user_uuid = uuid.UUID(user_id)
+        user_uuid = uuid.UUID(str(payload.get("sub")))
+        sid_uuid = uuid.UUID(str(payload.get("sid")))
     except ValueError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token invalido: sub nao e um UUID valido",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        raise _nao_autorizado("Token invalido: sub ou sid ausente")
 
-    sid = payload.get("sid")
-    if sid:
-        from app.models.session import Session
-        try:
-            sid_uuid = uuid.UUID(sid)
-        except ValueError:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Token invalido: sid nao e um UUID valido",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-        res_session = await db.execute(select(Session).where(Session.id == sid_uuid))
-        sessao_rec = res_session.scalars().first()
-        if sessao_rec and sessao_rec.revoked_at is not None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Sessao revogada",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+    res_session = await db.execute(select(Session).where(Session.id == sid_uuid))
+    sessao_rec = res_session.scalars().first()
+    if (
+        sessao_rec is None
+        or sessao_rec.user_id != user_uuid
+        or sessao_rec.token_hash != hash_token(token)
+    ):
+        raise _nao_autorizado("Sessao invalida")
+    if sessao_rec.revoked_at is not None:
+        raise _nao_autorizado("Sessao revogada")
+    expira = sessao_rec.expires_at
+    if expira.tzinfo is None:
+        expira = expira.replace(tzinfo=timezone.utc)
+    if expira <= datetime.now(timezone.utc):
+        raise _nao_autorizado("Sessao expirada")
 
     result = await db.execute(select(User).where(User.id == user_uuid))
     user = result.scalars().first()
     if not user or not user.active_status or user.deleted_at is not None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Usuario inativo ou removido",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        raise _nao_autorizado("Usuario inativo ou removido")
+    return user
+
+
+async def get_current_user_id(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    db: AsyncSession = Depends(get_db)
+) -> uuid.UUID:
+    user = await _usuario_do_token(credentials.credentials, db)
 
     if not user.is_verified:
         raise HTTPException(
@@ -125,20 +123,14 @@ async def get_optional_user_id(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_optional),
     db: AsyncSession = Depends(get_db)
 ) -> Optional[uuid.UUID]:
-    """Retorna o ID do usuário se autenticado, ou None para modo visitante/guest"""
+    """Retorna o ID do usuário autenticado, ou None para visitante
+
+    Sem credencial ou com conta nao verificada a requisicao segue como visitante.
+    Credencial invalida, revogada ou expirada recebe 401
+    """
     if not credentials:
         return None
-    token = credentials.credentials
-    try:
-        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-        user_id = payload.get("sub")
-        if not user_id:
-            return None
-        user_uuid = uuid.UUID(user_id)
-        result = await db.execute(select(User).where(User.id == user_uuid))
-        user = result.scalars().first()
-        if not user or not user.active_status or user.deleted_at is not None:
-            return None
-        return user.id
-    except Exception:
+    user = await _usuario_do_token(credentials.credentials, db)
+    if not user.is_verified:
         return None
+    return user.id

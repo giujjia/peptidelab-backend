@@ -3,6 +3,7 @@ import time
 import os
 import collections.abc
 import logging
+import sqlite3
 import pandas as pd
 from typing import Dict, List, Optional, Any
 
@@ -148,10 +149,37 @@ def detectar_colunas(sheets: Dict[str, pd.DataFrame]) -> Dict[str, Dict[str, Opt
 
     return resultado
 
+def _caminho_sessao(session_id: Any) -> Optional[str]:
+    """Retorna o caminho do SQLite da sessao ou None se o ID nao for seguro
+
+    Aceita somente UUID canonico (minusculo, com hifens) e arquivo regular
+    diretamente dentro de SESSIONS_DIR, sem symlink
+    """
+    if not isinstance(session_id, str):
+        return None
+    try:
+        if str(uuid.UUID(session_id)) != session_id:
+            return None
+    except ValueError:
+        return None
+
+    raiz = os.path.realpath(SESSIONS_DIR)
+    caminho = os.path.join(raiz, f"{session_id}.db")
+    if os.path.islink(caminho):
+        return None
+    if os.path.dirname(os.path.realpath(caminho)) != raiz:
+        return None
+    if os.path.exists(caminho) and not os.path.isfile(caminho):
+        return None
+    return caminho
+
+
 def criar_sessao(sheets: Dict[str, pd.DataFrame], user_id: Optional[str] = None) -> AnalysisSession:
     """Cria nova sessao no SQLite"""
     session_id = str(uuid.uuid4())
-    db_path = os.path.join(SESSIONS_DIR, f"{session_id}.db")
+    db_path = _caminho_sessao(session_id)
+    if db_path is None:
+        raise ValueError("Caminho de sessao invalido")
     session = AnalysisSession(session_id, db_path)
     # Salva os dataframes e metadata iniciais
     for name, df in sheets.items():
@@ -163,8 +191,8 @@ def criar_sessao(sheets: Dict[str, pd.DataFrame], user_id: Optional[str] = None)
 
 def obter_sessao(session_id: str, user_id: Optional[str] = None) -> Optional[AnalysisSession]:
     """Retorna sessao pelo ID e valida ownership se fornecido"""
-    db_path = os.path.join(SESSIONS_DIR, f"{session_id}.db")
-    if not os.path.exists(db_path):
+    db_path = _caminho_sessao(session_id)
+    if db_path is None or not os.path.exists(db_path):
         return None
 
     session = AnalysisSession(session_id, db_path)
@@ -181,8 +209,8 @@ def obter_sessao(session_id: str, user_id: Optional[str] = None) -> Optional[Ana
 
 def remover_sessao(session_id: str):
     """Remove sessao do disco"""
-    db_path = os.path.join(SESSIONS_DIR, f"{session_id}.db")
-    if os.path.exists(db_path):
+    db_path = _caminho_sessao(session_id)
+    if db_path is not None and os.path.exists(db_path):
         try:
             os.remove(db_path)
         except Exception:
@@ -198,20 +226,28 @@ def limpar_sessoes_expiradas():
     removidos = 0
     for filename in os.listdir(SESSIONS_DIR):
         if filename.endswith(".db"):
-            db_path = os.path.join(SESSIONS_DIR, filename)
             session_id = filename[:-3]
+            db_path = _caminho_sessao(session_id)
+            if db_path is None:
+                continue
             try:
                 session = AnalysisSession(session_id, db_path)
                 if agora - session.last_accessed_at > SESSION_TTL:
                     remover_sessao(session_id)
                     removidos += 1
-            except Exception:
-                # Se corrompido, exclui
+            except sqlite3.OperationalError as e:
+                # Bloqueio ou falha de acesso nao indica corrupcao, reavalia no proximo ciclo
+                logger.warning(f"Limpeza adiada para sessao {session_id}: {e}")
+            except sqlite3.DatabaseError as e:
+                # Arquivo que nao e banco SQLite valido
+                logger.warning(f"Sessao {session_id} corrompida removida: {e}")
                 try:
                     os.remove(db_path)
                     removidos += 1
                 except Exception:
                     pass
+            except Exception as e:
+                logger.error(f"Limpeza da sessao {session_id} falhou, arquivo preservado: {e}")
 
     if removidos > 0:
         logger.info(f"Limpeza: {removidos} sessoes expiradas em disco removidas")

@@ -4,8 +4,9 @@ import shutil
 import zipfile
 import logging
 from typing import Optional, Dict, Any
-from fastapi import APIRouter, HTTPException, BackgroundTasks, Query
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query
 from fastapi.responses import FileResponse, JSONResponse
+from app.core.rate_limiter import rate_limiter
 from starlette.concurrency import run_in_threadpool
 
 from app.schemas.job import MutationType
@@ -101,7 +102,7 @@ async def get_example(
         "content": content
     }
 
-@router.post("/run-example/{mutation_type}", status_code=200)
+@router.post("/run-example/{mutation_type}", status_code=200, dependencies=[Depends(rate_limiter(limite=5, janela=60))])
 async def run_ephemeral_example(
     mutation_type: str,
     background_tasks: BackgroundTasks

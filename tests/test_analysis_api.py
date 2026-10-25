@@ -16,6 +16,7 @@ from sqlalchemy.orm import sessionmaker
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from auth_helpers import token_com_sessao  # noqa: E402
 from app.main import app
 from app.core.database import Base, get_db
 from app.models.user import User
@@ -304,8 +305,8 @@ class TestSprint3(unittest.IsolatedAsyncioTestCase):
             uid_a = str(user_a.id)
             uid_b = str(user_b.id)
 
-        token_a = create_access_token({"sub": uid_a})
-        token_b = create_access_token({"sub": uid_b})
+        token_a = await token_com_sessao(TestSessionLocal, uid_a)
+        token_b = await token_com_sessao(TestSessionLocal, uid_b)
 
         # 2. Usuário A carrega dados (cria sessão pertencente ao Usuário A)
         resp_load = self.client.post(
@@ -347,8 +348,8 @@ class TestSprint3(unittest.IsolatedAsyncioTestCase):
             uid_a = str(user_a.id)
             uid_b = str(user_b.id)
 
-        token_a = create_access_token({"sub": uid_a})
-        token_b = create_access_token({"sub": uid_b})
+        token_a = await token_com_sessao(TestSessionLocal, uid_a)
+        token_b = await token_com_sessao(TestSessionLocal, uid_b)
 
         # 2. Usuário A cria sessão
         resp_load = self.client.post(
@@ -427,7 +428,7 @@ class TestSprint3(unittest.IsolatedAsyncioTestCase):
             db.add_all([job, task])
             await db.commit()
 
-        token = create_access_token({"sub": uid})
+        token = await token_com_sessao(TestSessionLocal, uid)
 
         # 2. Testa listagem de tasks
         resp_tasks = self.client.get(

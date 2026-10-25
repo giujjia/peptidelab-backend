@@ -1,61 +1,82 @@
-import os
+import ipaddress
 import logging
+import random
 import time
-import threading
 from threading import Lock
 from fastapi import Request, HTTPException, status
+from sqlalchemy import text
 
 logger = logging.getLogger(__name__)
+
+# Mantidos apenas para compatibilidade de imports antigos; o contador real fica no banco
 limites_memoria = {}
 lock_memoria = Lock()
 
+_UPSERT = text(
+    "INSERT INTO rate_limit_counters (key, count, reset_at) VALUES (:chave, 1, :reset) "
+    "ON CONFLICT (key) DO UPDATE SET "
+    "count = CASE WHEN rate_limit_counters.reset_at <= :agora THEN 1 ELSE rate_limit_counters.count + 1 END, "
+    "reset_at = CASE WHEN rate_limit_counters.reset_at <= :agora THEN :reset ELSE rate_limit_counters.reset_at END "
+    "RETURNING count"
+)
+_EXPURGO = text("DELETE FROM rate_limit_counters WHERE reset_at <= :agora")
+
+
+def _redes_confiaveis():
+    from app.core.config import settings
+    redes = []
+    for item in settings.TRUSTED_PROXIES.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            redes.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            logger.warning(f"TRUSTED_PROXIES: entrada invalida ignorada: {item}")
+    return redes
+
+
 def get_client_ip(request: Request) -> str:
-    real_ip = request.headers.get("X-Real-IP")
-    if real_ip:
-        return real_ip.strip()
-    return request.client.host if request.client else "unknown"
+    """IP do cliente; X-Real-IP so vale quando a conexao vem de proxy confiavel"""
+    origem = request.client.host if request.client else "unknown"
+    real_ip = (request.headers.get("X-Real-IP") or "").strip()
+    if not real_ip:
+        return origem
+    try:
+        origem_ip = ipaddress.ip_address(origem)
+        ipaddress.ip_address(real_ip)
+    except ValueError:
+        return origem
+    if any(origem_ip in rede for rede in _redes_confiaveis()):
+        return real_ip
+    return origem
 
-def _limpeza_periodica(intervalo: int = 300) -> None:
-    """Thread em background para expurgar chaves expiradas periodicamente"""
-    while True:
-        time.sleep(intervalo)
-        agora = time.time()
-        with lock_memoria:
-            chaves_expiradas = [k for k, v in limites_memoria.items() if v["reset_at"] < agora]
-            for k in chaves_expiradas:
-                limites_memoria.pop(k, None)
 
-# Inicia thread de expurgo em background
-thread_limpeza = threading.Thread(target=_limpeza_periodica, daemon=True)
-thread_limpeza.start()
+async def verificar_limite(chave: str, limite: int, janela: int) -> bool:
+    """Incrementa o contador compartilhado e informa se a chave ainda esta dentro do limite"""
+    from app.core.database import AsyncSessionLocal
 
-def verificar_limite_memoria(chave: str, limite: int, janela: int) -> bool:
     agora = time.time()
-    with lock_memoria:
-        if chave not in limites_memoria:
-            limites_memoria[chave] = {
-                "count": 1,
-                "reset_at": agora + janela
-            }
-            return True
+    try:
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(_UPSERT, {"chave": chave, "reset": agora + janela, "agora": agora})
+            contagem = result.scalar_one()
+            if random.random() < 0.01:
+                await db.execute(_EXPURGO, {"agora": agora})
+            await db.commit()
+    except Exception as e:
+        # Sem banco a API nao atende de qualquer forma; nao bloquear por falha do contador
+        logger.error(f"Rate limiter indisponivel para {chave}: {e}")
+        return True
+    return contagem <= limite
 
-        dados = limites_memoria[chave]
-        if dados["reset_at"] < agora:
-            limites_memoria[chave] = {
-                "count": 1,
-                "reset_at": agora + janela
-            }
-            return True
-
-        dados["count"] += 1
-        return dados["count"] <= limite
 
 def rate_limiter(limite: int = 10, janela: int = 60):
     async def dependency(request: Request):
         ip = get_client_ip(request)
         chave = f"rate_limit:{request.url.path}:{ip}"
 
-        if not verificar_limite_memoria(chave, limite, janela):
+        if not await verificar_limite(chave, limite, janela):
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="Request limit exceeded. Please try again later.",

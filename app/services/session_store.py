@@ -45,15 +45,22 @@ class SessionStore:
         mapeamento = self.obter_mapeamento()
         if chave in mapeamento["original_to_safe"]:
             tabela_segura = mapeamento["original_to_safe"][chave]["safe_table"]
-            mapa_colunas = mapeamento["original_to_safe"][chave]["columns"]
+            mapa_antigo = mapeamento["original_to_safe"][chave]["columns"]
         else:
-            indice = len(mapeamento["original_to_safe"])
-            tabela_segura = f"sheet_{indice}"
-            mapa_colunas = {}
+            # Proximo indice livre, sem reaproveitar tabela de aba existente apos exclusao
+            usados = [
+                int(info["safe_table"].split("_")[1])
+                for info in mapeamento["original_to_safe"].values()
+            ]
+            tabela_segura = f"sheet_{max(usados) + 1 if usados else 0}"
+            mapa_antigo = {}
+        # Mapa reflete somente as colunas atuais, mantendo o nome interno das que permanecem
+        mapa_colunas = {col: mapa_antigo[col] for col in df.columns if col in mapa_antigo}
+        proximo = max((int(v.split("_")[1]) for v in mapa_colunas.values()), default=-1) + 1
         for col in df.columns:
             if col not in mapa_colunas:
-                col_idx = len(mapa_colunas)
-                mapa_colunas[col] = f"col_{col_idx}"
+                mapa_colunas[col] = f"col_{proximo}"
+                proximo += 1
         df_renomeado = df.rename(columns=mapa_colunas)
         conexao = self.obter_conexao()
         try:

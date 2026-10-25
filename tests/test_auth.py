@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from auth_helpers import token_com_sessao  # noqa: E402
 from app.main import app
 from app.core.database import Base, get_db
 from app.core.config import settings
@@ -323,8 +324,8 @@ class TestAuthAndEmailVerificationFull(unittest.IsolatedAsyncioTestCase):
             admin_id = str(u_admin.id)
 
         from app.auth.security import create_access_token
-        token_common = create_access_token({"sub": common_id})
-        token_admin = create_access_token({"sub": admin_id})
+        token_common = await token_com_sessao(TestSessionLocal, common_id)
+        token_admin = await token_com_sessao(TestSessionLocal, admin_id)
 
         resp_common = self.client.get(
             "/api/v1/auth/admin/email-usage",

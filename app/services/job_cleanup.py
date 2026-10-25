@@ -37,34 +37,39 @@ class JobCleanupService:
 
         return list(set(dirs))
 
+    def _alvo(self, file_path: str) -> Path:
+        """Caminho que sera validado e removido: relativos sempre a partir de base_dir"""
+        path_obj = Path(file_path)
+        return path_obj if path_obj.is_absolute() else self.base_dir / path_obj
+
     def is_safe_path(self, file_path: str) -> bool:
         """
         Valida se o caminho:
         1. Não é nulo e não é uma URL lógica HTTP/S ou endpoint API.
-        2. Resolvido canonicamente, permanece dentro de uma raiz base autorizada.
-        3. Nenhum componente intermediário (ou final) do caminho original não resolvido é um symlink.
+        2. Não contém componentes '..'.
+        3. O alvo (relativos a partir de base_dir) está lexicalmente e canonicamente na mesma raiz autorizada.
+        4. Nenhum componente do alvo dentro da raiz é um symlink.
         """
         if not file_path or file_path.startswith(("http://", "https://", "/api/")):
             return False
 
         try:
-            path_obj = Path(file_path)
-            resolved = path_obj.resolve(strict=False)
+            if ".." in Path(file_path).parts:
+                return False
 
-            allowed_dirs = self.get_allowed_base_dirs()
+            target = self._alvo(file_path)
+            resolved = target.resolve(strict=False)
+
             matched_base = None
-            for base_dir in allowed_dirs:
-                if resolved.is_relative_to(base_dir):
+            for base_dir in self.get_allowed_base_dirs():
+                if target.is_relative_to(base_dir) and resolved.is_relative_to(base_dir):
                     matched_base = base_dir
                     break
 
             if not matched_base:
                 return False
 
-            try:
-                rel_path = path_obj.relative_to(matched_base) if path_obj.is_absolute() else path_obj
-            except ValueError:
-                rel_path = resolved.relative_to(matched_base)
+            rel_path = target.relative_to(matched_base)
 
             curr = matched_base
             for part in rel_path.parts:
@@ -105,8 +110,7 @@ class JobCleanupService:
                 result.security_violations.append(p)
                 continue
 
-            path_obj = Path(p)
-            target = (self.base_dir / path_obj) if not path_obj.is_absolute() else path_obj
+            target = self._alvo(p)
 
             if not target.exists():
                 result.missing.append(p)

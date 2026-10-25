@@ -118,17 +118,30 @@ async def registrar_usuario(
             await enviar_email_verificacao(db, novo_user.email, token_raw, reason="register")
             await registrar_envio_rate_limit(db, novo_user.email)
 
-        # Gera token JWT de auto-login ao registrar
-        session_id = uuid.uuid4()
-        token = create_access_token(data={"sub": str(novo_user.id), "sid": str(session_id)})
-        return {
+        resposta = {
             "id": str(novo_user.id),
             "email": novo_user.email,
             "role": novo_user.role,
             "is_verified": novo_user.is_verified,
-            "access_token": token,
-            "token_type": "bearer"
         }
+
+        # Auto-login apenas para conta ja verificada, com sessao persistida e revogavel
+        if novo_user.is_verified:
+            session_id = uuid.uuid4()
+            token = create_access_token(data={"sub": str(novo_user.id), "sid": str(session_id)})
+            db.add(Session(
+                id=session_id,
+                token_hash=hashlib.sha256(token.encode()).hexdigest(),
+                user_id=novo_user.id,
+                expires_at=datetime.now(timezone.utc) + timedelta(days=1),
+                user_agent=request.headers.get("user-agent"),
+                ip_address=request.client.host if request.client else None
+            ))
+            await db.commit()
+            resposta["access_token"] = token
+            resposta["token_type"] = "bearer"
+
+        return resposta
     except HTTPException:
         raise
     except Exception as e:
@@ -168,7 +181,7 @@ def verificar_bloqueio_login(chave: str) -> bool:
             return True
         return False
 
-@router.post("/login", response_model=TokenResponse, dependencies=[Depends(rate_limiter(limite=30, janela=60))])
+@router.post("/login", response_model=TokenResponse, dependencies=[Depends(rate_limiter(limite=5, janela=60))])
 async def login_usuario(
     req: UserLogin,
     request: Request,
@@ -275,17 +288,24 @@ async def logout_usuario(
     token = credentials.credentials
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-        sid = payload.get("sid")
-        if sid:
-            sid_uuid = uuid.UUID(sid)
-            result = await db.execute(select(Session).where(Session.id == sid_uuid))
-            sessao = result.scalars().first()
-            if sessao:
-                sessao.revoked_at = datetime.now(timezone.utc)
-                db.add(sessao)
-                await db.commit()
-    except Exception:
-        pass
+        sid_uuid = uuid.UUID(str(payload.get("sid")))
+    except (jwt.InvalidTokenError, ValueError):
+        # Token sem sessao valida nao tem o que revogar
+        return {"message": "Sessao encerrada com sucesso"}
+
+    try:
+        result = await db.execute(select(Session).where(Session.id == sid_uuid))
+        sessao = result.scalars().first()
+        if sessao and sessao.revoked_at is None:
+            sessao.revoked_at = datetime.now(timezone.utc)
+            db.add(sessao)
+            await db.commit()
+    except Exception as e:
+        logger.error(f"Falha ao revogar sessao no logout: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Nao foi possivel encerrar a sessao no servidor. Tente novamente."
+        )
     return {"message": "Sessao encerrada com sucesso"}
 
 @router.post("/logout/all", status_code=200)
@@ -425,8 +445,8 @@ async def solicitar_recuperacao(
     db: AsyncSession = Depends(get_db)
 ):
     email_norm = req.email.strip().lower()
-    from app.core.rate_limiter import verificar_limite_memoria
-    if not verificar_limite_memoria(f"rate_limit:/forgot-password:email:{email_norm}", 3, 300):
+    from app.core.rate_limiter import verificar_limite
+    if not await verificar_limite(f"rate_limit:/forgot-password:email:{email_norm}", 3, 300):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Request limit exceeded. Please try again later."

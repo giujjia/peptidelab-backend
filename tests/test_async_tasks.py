@@ -18,6 +18,7 @@ import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from auth_helpers import token_com_sessao  # noqa: E402
 from app.main import app
 from app.core.database import Base, get_db
 from app.models.user import User
@@ -51,7 +52,7 @@ class TestSprint4(unittest.IsolatedAsyncioTestCase):
             await db.commit()
             await db.refresh(self.test_user)
 
-        self.token = create_access_token(data={"sub": str(self.test_user.id)})
+        self.token = await token_com_sessao(TestSessionLocal, self.test_user.id)
         self.headers = {"Authorization": f"Bearer {self.token}"}
 
     async def asyncTearDown(self):

@@ -15,7 +15,7 @@ from app.processors.stoploss import process_stoploss
 import shutil
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, func, text
 from typing import List, Optional
 from app.core.database import AsyncSessionLocal, get_db
 from app.auth.security import get_current_user_id
@@ -49,26 +49,46 @@ router = APIRouter()
 
 
 
+def _tamanho_arquivo(path: Optional[str]) -> int:
+    if path and os.path.exists(path):
+        try:
+            return os.path.getsize(path)
+        except Exception:
+            return 0
+    return 0
+
+
 async def get_user_storage_usage(user_id: uuid.UUID, db: AsyncSession) -> int:
+    """Arquivos atuais, texto de entrada no banco e reserva de saida dos Jobs ativos"""
     result = await db.execute(select(Job).where(Job.user_id == user_id))
     jobs = result.scalars().all()
     total_size = 0
     for job in jobs:
-        paths = [
-            job.file_url,
-            job.output_fasta_path,
-            job.output_dbf_path,
-            job.output_dbpepmutref_path,
-            job.output_inframe_path,
-            job.output_ext_path
-        ]
-        for path in paths:
-            if path and os.path.exists(path):
-                try:
-                    total_size += os.path.getsize(path)
-                except Exception:
-                    pass
+        entrada = _tamanho_arquivo(job.file_url) + len((job.input_text or "").encode())
+        total_size += entrada
+        for path in (job.output_fasta_path, job.output_dbf_path, job.output_dbpepmutref_path,
+                     job.output_inframe_path, job.output_ext_path):
+            total_size += _tamanho_arquivo(path)
+        if job.status in (JobStatus.PENDING, JobStatus.PROCESSING):
+            total_size += entrada * settings.JOB_OUTPUT_RESERVE_FACTOR
     return total_size
+
+
+async def _travar_cota_do_usuario(db: AsyncSession, user_id: uuid.UUID) -> None:
+    """Serializa checagem e criacao de Jobs do mesmo usuario ate o commit (PostgreSQL)"""
+    if db.bind.dialect.name == "postgresql":
+        await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:uid))"), {"uid": str(user_id)})
+
+
+def _erro_cota() -> HTTPException:
+    mb = settings.USER_STORAGE_QUOTA // (1024 * 1024)
+    return HTTPException(
+        status_code=400,
+        detail=(
+            f"Cota de armazenamento excedida ({mb} MB). Por favor, exclua um job antigo para liberar espaço. "
+            f"Nota: Todos os arquivos de resultados são mantidos por até {settings.JOB_RETENTION_DAYS} dias."
+        ),
+    )
 
 @router.post("/", response_model=JobResponse, status_code=201, dependencies=[Depends(rate_limiter(limite=5, janela=60))])
 async def create_job(
@@ -79,12 +99,22 @@ async def create_job(
     user_id: uuid.UUID = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db)
 ):
+    await _travar_cota_do_usuario(db, user_id)
+
+    ativos = await db.execute(
+        select(func.count()).select_from(Job).where(
+            Job.user_id == user_id, Job.status.in_((JobStatus.PENDING, JobStatus.PROCESSING))
+        )
+    )
+    if ativos.scalar_one() >= settings.JOBS_MAX_ACTIVE_USER:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Limite de {settings.JOBS_MAX_ACTIVE_USER} jobs em andamento atingido. Aguarde a conclusao de um deles."
+        )
+
     usage = await get_user_storage_usage(user_id, db)
     if usage >= settings.USER_STORAGE_QUOTA:
-        raise HTTPException(
-            status_code=400,
-            detail="Cota de armazenamento excedida (200 MB). Por favor, exclua um job antigo para liberar espaço. Nota: Todos os arquivos de resultados são mantidos por até 60 dias."
-        )
+        raise _erro_cota()
 
     if input_mode == "text":
         if not input_text:
@@ -103,10 +133,7 @@ async def create_job(
             if usage + uploaded_size > settings.USER_STORAGE_QUOTA:
                 if os.path.exists(file_url):
                     os.remove(file_url)
-                raise HTTPException(
-                    status_code=400,
-                    detail="Cota de armazenamento excedida (200 MB). Por favor, exclua um job antigo para liberar espaço. Nota: Todos os arquivos de resultados são mantidos por até 60 dias."
-                )
+                raise _erro_cota()
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
