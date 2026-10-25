@@ -14,14 +14,21 @@ async def enviar_email(
     assunto: str,
     html_content: str,
     text_content: Optional[str] = None,
-    reason: str = "general"
+    reason: str = "general",
+    idempotency_key: Optional[str] = None
 ) -> bool:
     """
     Serviço centralizado de envio de e-mails transacionais utilizando Resend API.
     Registra auditoria no banco de dados.
     """
     provider = "resend" if settings.RESEND_API_KEY else "mock"
-    sucesso = await enviar_email_resend_api(destinatario, assunto, html_content, text_content)
+    sucesso = await enviar_email_resend_api(
+        destinatario=destinatario,
+        assunto=assunto,
+        html_content=html_content,
+        text_content=text_content,
+        idempotency_key=idempotency_key
+    )
 
     status_log = "success" if sucesso else "failed"
     await registrar_log_envio(db, destinatario, reason=reason, status=status_log, provider=provider)
@@ -101,96 +108,9 @@ async def enviar_email_recuperacao(db: AsyncSession, destinatario: str, token: s
     return await enviar_email(db, destinatario, assunto, html_content, text_content, reason="password_reset")
 
 
-async def enviar_email_conclusao_task(
-    db: AsyncSession,
-    destinatario: str,
-    sheet_name: str,
-    total_linhas: int,
-    job_id: Optional[str] = None
-) -> bool:
-    link = f"{settings.FRONTEND_URL}/analysis" + (f"?job_id={job_id}" if job_id else "")
-    assunto = f"ESM-1v Analysis Completed ({sheet_name}) — PeptideLab"
-
-    text_content = (
-        f"Hello,\n\n"
-        f"ESM-1v score calculations for dataset '{sheet_name}' have completed successfully.\n"
-        f"Total mutations processed: {total_linhas}\n\n"
-        f"You can view and download your results by visiting the link below:\n\n"
-        f"{link}\n\n"
-        f"Best regards,\nPeptideLab Team"
-    )
-
-    html_content = f"""
-    <!DOCTYPE html>
-    <html>
-    <head><meta charset="utf-8"></head>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
-        <div style="background-color: #1a1540; padding: 20px; text-align: center; border-radius: 8px 8px 0 0;">
-            <h1 style="color: #ffffff; margin: 0; font-size: 24px;">PeptideLab</h1>
-        </div>
-        <div style="border: 1px solid #e2e8f0; border-top: none; padding: 30px; border-radius: 0 0 8px 8px; background-color: #ffffff;">
-            <h2 style="color: #1a1540; margin-top: 0;">Analysis Completed</h2>
-            <p>Hello,</p>
-            <p>The <strong>ESM-1v</strong> pathogenicity scoring for dataset <strong>{sheet_name}</strong> has finished.</p>
-            <p style="background-color: #f8fafc; padding: 12px; border-radius: 6px; border: 1px solid #e2e8f0;">
-                📊 <strong>Total mutations processed:</strong> {total_linhas}
-            </p>
-            <div style="text-align: center; margin: 30px 0;">
-                <a href="{link}" style="background-color: #5248A2; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">View Results on PeptideLab</a>
-            </div>
-            <p style="font-size: 13px; color: #64748b;">Or copy and paste the following link into your browser:<br><a href="{link}" style="color: #5248A2;">{link}</a></p>
-        </div>
-    </body>
-    </html>
-    """
-
-    return await enviar_email(db, destinatario, assunto, html_content, text_content, reason="task_completion")
-
-
-def enviar_email_conclusao_task_sync(
-    destinatario: str,
-    sheet_name: str,
-    total_linhas: int,
-    job_id: Optional[str] = None
-) -> bool:
-    """Synchronous wrapper for safe invocation from worker thread"""
+def _exec_sync(coro):
+    """Executa corrotina assíncrona de forma segura a partir de contexto síncrono"""
     import asyncio
-    link = f"{settings.FRONTEND_URL}/analysis" + (f"?job_id={job_id}" if job_id else "")
-    assunto = f"ESM-1v Analysis Completed ({sheet_name}) — PeptideLab"
-
-    text_content = (
-        f"Hello,\n\n"
-        f"ESM-1v score calculations for dataset '{sheet_name}' have completed successfully.\n"
-        f"Total mutations processed: {total_linhas}\n\n"
-        f"You can view and download your results by visiting the link below:\n\n"
-        f"{link}\n\n"
-        f"Best regards,\nPeptideLab Team"
-    )
-
-    html_content = f"""
-    <!DOCTYPE html>
-    <html>
-    <head><meta charset="utf-8"></head>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
-        <div style="background-color: #1a1540; padding: 20px; text-align: center; border-radius: 8px 8px 0 0;">
-            <h1 style="color: #ffffff; margin: 0; font-size: 24px;">PeptideLab</h1>
-        </div>
-        <div style="border: 1px solid #e2e8f0; border-top: none; padding: 30px; border-radius: 0 0 8px 8px; background-color: #ffffff;">
-            <h2 style="color: #1a1540; margin-top: 0;">Analysis Completed</h2>
-            <p>Hello,</p>
-            <p>The <strong>ESM-1v</strong> pathogenicity scoring for dataset <strong>{sheet_name}</strong> has finished.</p>
-            <p style="background-color: #f8fafc; padding: 12px; border-radius: 6px; border: 1px solid #e2e8f0;">
-                📊 <strong>Total mutations processed:</strong> {total_linhas}
-            </p>
-            <div style="text-align: center; margin: 30px 0;">
-                <a href="{link}" style="background-color: #5248A2; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">View Results on PeptideLab</a>
-            </div>
-            <p style="font-size: 13px; color: #64748b;">Or copy and paste the following link into your browser:<br><a href="{link}" style="color: #5248A2;">{link}</a></p>
-        </div>
-    </body>
-    </html>
-    """
-
     try:
         loop = asyncio.get_event_loop()
     except RuntimeError:
@@ -200,6 +120,218 @@ def enviar_email_conclusao_task_sync(
     if loop.is_running():
         import concurrent.futures
         with concurrent.futures.ThreadPoolExecutor() as pool:
-            return pool.submit(asyncio.run, enviar_email_resend_api(destinatario, assunto, html_content, text_content)).result()
+            return pool.submit(asyncio.run, coro).result()
     else:
-        return loop.run_until_complete(enviar_email_resend_api(destinatario, assunto, html_content, text_content))
+        return loop.run_until_complete(coro)
+
+
+async def enviar_email_conclusao_task(
+    db: AsyncSession,
+    destinatario: str,
+    sheet_name: str,
+    total_linhas: int,
+    task_id: Optional[str] = None,
+    job_id: Optional[str] = None
+) -> bool:
+    link = f"{settings.FRONTEND_URL}/analysis" + (f"?job_id={job_id}" if job_id else "")
+    assunto = f"ESM-1v Analysis Completed ({sheet_name}) — PeptideLab"
+    idempotency_key = f"peptidelab-esm-{task_id}-done" if task_id else None
+
+    text_content = (
+        f"Hello,\n\n"
+        f"ESM-1v score calculations for dataset '{sheet_name}' have completed successfully.\n"
+        f"Total mutations processed: {total_linhas}\n\n"
+        f"You can view and download your results by visiting the link below:\n"
+        f"{link}\n\n"
+        f"Please note: Analytical sessions have a temporary retention period (30 minutes of idle time). "
+        f"We recommend accessing and exporting your results promptly.\n\n"
+        f"Best regards,\nPeptideLab Team"
+    )
+
+    html_content = f"""
+    <!DOCTYPE html>
+    <html>
+    <head><meta charset="utf-8"></head>
+    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
+        <div style="background-color: #1a1540; padding: 20px; text-align: center; border-radius: 8px 8px 0 0;">
+            <h1 style="color: #ffffff; margin: 0; font-size: 24px;">PeptideLab</h1>
+        </div>
+        <div style="border: 1px solid #e2e8f0; border-top: none; padding: 30px; border-radius: 0 0 8px 8px; background-color: #ffffff;">
+            <h2 style="color: #1a1540; margin-top: 0;">Analysis Completed</h2>
+            <p>Hello,</p>
+            <p>The <strong>ESM-1v</strong> pathogenicity scoring for dataset <strong>{sheet_name}</strong> has finished successfully.</p>
+            <p style="background-color: #f8fafc; padding: 12px; border-radius: 6px; border: 1px solid #e2e8f0;">
+                📊 <strong>Total mutations processed:</strong> {total_linhas}
+            </p>
+            <div style="text-align: center; margin: 30px 0;">
+                <a href="{link}" style="background-color: #5248A2; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">View Results on PeptideLab</a>
+            </div>
+            <p style="font-size: 13px; color: #64748b;">Or copy and paste the following link into your browser:<br><a href="{link}" style="color: #5248A2;">{link}</a></p>
+            <p style="font-size: 12px; color: #94a3b8; border-top: 1px solid #e2e8f0; padding-top: 12px; margin-top: 24px;">
+                ⚠️ <em>Notice: Analytical sessions are temporary (30-minute idle retention). We recommend accessing and exporting your results promptly.</em>
+            </p>
+        </div>
+    </body>
+    </html>
+    """
+
+    return await enviar_email(
+        db, destinatario, assunto, html_content, text_content,
+        reason="task_completion", idempotency_key=idempotency_key
+    )
+
+
+def enviar_email_conclusao_task_sync(
+    destinatario: str,
+    sheet_name: str,
+    total_linhas: int,
+    task_id: Optional[str] = None,
+    job_id: Optional[str] = None
+) -> bool:
+    """Synchronous wrapper for safe invocation from worker thread with idempotency"""
+    link = f"{settings.FRONTEND_URL}/analysis" + (f"?job_id={job_id}" if job_id else "")
+    assunto = f"ESM-1v Analysis Completed ({sheet_name}) — PeptideLab"
+    idempotency_key = f"peptidelab-esm-{task_id}-done" if task_id else None
+
+    text_content = (
+        f"Hello,\n\n"
+        f"ESM-1v score calculations for dataset '{sheet_name}' have completed successfully.\n"
+        f"Total mutations processed: {total_linhas}\n\n"
+        f"You can view and download your results by visiting the link below:\n"
+        f"{link}\n\n"
+        f"Please note: Analytical sessions have a temporary retention period (30 minutes of idle time). "
+        f"We recommend accessing and exporting your results promptly.\n\n"
+        f"Best regards,\nPeptideLab Team"
+    )
+
+    html_content = f"""
+    <!DOCTYPE html>
+    <html>
+    <head><meta charset="utf-8"></head>
+    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
+        <div style="background-color: #1a1540; padding: 20px; text-align: center; border-radius: 8px 8px 0 0;">
+            <h1 style="color: #ffffff; margin: 0; font-size: 24px;">PeptideLab</h1>
+        </div>
+        <div style="border: 1px solid #e2e8f0; border-top: none; padding: 30px; border-radius: 0 0 8px 8px; background-color: #ffffff;">
+            <h2 style="color: #1a1540; margin-top: 0;">Analysis Completed</h2>
+            <p>Hello,</p>
+            <p>The <strong>ESM-1v</strong> pathogenicity scoring for dataset <strong>{sheet_name}</strong> has finished successfully.</p>
+            <p style="background-color: #f8fafc; padding: 12px; border-radius: 6px; border: 1px solid #e2e8f0;">
+                📊 <strong>Total mutations processed:</strong> {total_linhas}
+            </p>
+            <div style="text-align: center; margin: 30px 0;">
+                <a href="{link}" style="background-color: #5248A2; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">View Results on PeptideLab</a>
+            </div>
+            <p style="font-size: 13px; color: #64748b;">Or copy and paste the following link into your browser:<br><a href="{link}" style="color: #5248A2;">{link}</a></p>
+            <p style="font-size: 12px; color: #94a3b8; border-top: 1px solid #e2e8f0; padding-top: 12px; margin-top: 24px;">
+                ⚠️ <em>Notice: Analytical sessions are temporary (30-minute idle retention). We recommend accessing and exporting your results promptly.</em>
+            </p>
+        </div>
+    </body>
+    </html>
+    """
+
+    return _exec_sync(enviar_email_resend_api(
+        destinatario, assunto, html_content, text_content, idempotency_key=idempotency_key
+    ))
+
+
+async def enviar_email_falha_task(
+    db: AsyncSession,
+    destinatario: str,
+    sheet_name: str,
+    task_id: Optional[str] = None,
+    job_id: Optional[str] = None
+) -> bool:
+    link = f"{settings.FRONTEND_URL}/analysis" + (f"?job_id={job_id}" if job_id else "")
+    assunto = f"ESM-1v Analysis Failed ({sheet_name}) — PeptideLab"
+    idempotency_key = f"peptidelab-esm-{task_id}-error" if task_id else None
+
+    text_content = (
+        f"Hello,\n\n"
+        f"The ESM-1v pathogenicity scoring for dataset '{sheet_name}' could not be completed.\n\n"
+        f"Please access the PeptideLab application to check your dataset or restart the analysis:\n"
+        f"{link}\n\n"
+        f"If the issue persists, ensure your sequence data and column mappings are valid.\n\n"
+        f"Best regards,\nPeptideLab Team"
+    )
+
+    html_content = f"""
+    <!DOCTYPE html>
+    <html>
+    <head><meta charset="utf-8"></head>
+    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
+        <div style="background-color: #1a1540; padding: 20px; text-align: center; border-radius: 8px 8px 0 0;">
+            <h1 style="color: #ffffff; margin: 0; font-size: 24px;">PeptideLab</h1>
+        </div>
+        <div style="border: 1px solid #e2e8f0; border-top: none; padding: 30px; border-radius: 0 0 8px 8px; background-color: #ffffff;">
+            <h2 style="color: #c53030; margin-top: 0;">Analysis Unsuccessful</h2>
+            <p>Hello,</p>
+            <p>The <strong>ESM-1v</strong> pathogenicity scoring for dataset <strong>{sheet_name}</strong> could not be completed.</p>
+            <p style="background-color: #fff5f5; padding: 12px; border-radius: 6px; border: 1px solid #fed7d7; color: #c53030;">
+                The task encountered an error during execution and could not be finalized. No partial results were persisted.
+            </p>
+            <div style="text-align: center; margin: 30px 0;">
+                <a href="{link}" style="background-color: #5248A2; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">Open PeptideLab</a>
+            </div>
+            <p style="font-size: 13px; color: #64748b;">Or copy and paste the following link into your browser:<br><a href="{link}" style="color: #5248A2;">{link}</a></p>
+            <p style="font-size: 13px; color: #64748b;">Please review your input columns and sequence data in the application and try running the analysis again.</p>
+        </div>
+    </body>
+    </html>
+    """
+
+    return await enviar_email(
+        db, destinatario, assunto, html_content, text_content,
+        reason="task_failure", idempotency_key=idempotency_key
+    )
+
+
+def enviar_email_falha_task_sync(
+    destinatario: str,
+    sheet_name: str,
+    task_id: Optional[str] = None,
+    job_id: Optional[str] = None
+) -> bool:
+    """Synchronous wrapper for safe invocation from worker thread with idempotency"""
+    link = f"{settings.FRONTEND_URL}/analysis" + (f"?job_id={job_id}" if job_id else "")
+    assunto = f"ESM-1v Analysis Failed ({sheet_name}) — PeptideLab"
+    idempotency_key = f"peptidelab-esm-{task_id}-error" if task_id else None
+
+    text_content = (
+        f"Hello,\n\n"
+        f"The ESM-1v pathogenicity scoring for dataset '{sheet_name}' could not be completed.\n\n"
+        f"Please access the PeptideLab application to check your dataset or restart the analysis:\n"
+        f"{link}\n\n"
+        f"If the issue persists, ensure your sequence data and column mappings are valid.\n\n"
+        f"Best regards,\nPeptideLab Team"
+    )
+
+    html_content = f"""
+    <!DOCTYPE html>
+    <html>
+    <head><meta charset="utf-8"></head>
+    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
+        <div style="background-color: #1a1540; padding: 20px; text-align: center; border-radius: 8px 8px 0 0;">
+            <h1 style="color: #ffffff; margin: 0; font-size: 24px;">PeptideLab</h1>
+        </div>
+        <div style="border: 1px solid #e2e8f0; border-top: none; padding: 30px; border-radius: 0 0 8px 8px; background-color: #ffffff;">
+            <h2 style="color: #c53030; margin-top: 0;">Analysis Unsuccessful</h2>
+            <p>Hello,</p>
+            <p>The <strong>ESM-1v</strong> pathogenicity scoring for dataset <strong>{sheet_name}</strong> could not be completed.</p>
+            <p style="background-color: #fff5f5; padding: 12px; border-radius: 6px; border: 1px solid #fed7d7; color: #c53030;">
+                The task encountered an error during execution and could not be finalized. No partial results were persisted.
+            </p>
+            <div style="text-align: center; margin: 30px 0;">
+                <a href="{link}" style="background-color: #5248A2; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">Open PeptideLab</a>
+            </div>
+            <p style="font-size: 13px; color: #64748b;">Or copy and paste the following link into your browser:<br><a href="{link}" style="color: #5248A2;">{link}</a></p>
+            <p style="font-size: 13px; color: #64748b;">Please review your input columns and sequence data in the application and try running the analysis again.</p>
+        </div>
+    </body>
+    </html>
+    """
+
+    return _exec_sync(enviar_email_resend_api(
+        destinatario, assunto, html_content, text_content, idempotency_key=idempotency_key
+    ))

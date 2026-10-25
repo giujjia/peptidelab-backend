@@ -10,6 +10,19 @@ from app.services.analysis_session import obter_sessao
 
 logger = logging.getLogger(__name__)
 
+
+def mapear_multiplas_origens(df_ref: pd.DataFrame, col_chave: str, col_valor: str) -> dict:
+    """Chave -> todos os valores distintos na ordem de aparicao, unidos por '|'"""
+    mapa = {}
+    for chave, valor in zip(df_ref[col_chave], df_ref[col_valor]):
+        if pd.isna(chave) or pd.isna(valor) or str(valor).strip() == "":
+            continue
+        valores = mapa.setdefault(chave, [])
+        if str(valor) not in valores:
+            valores.append(str(valor))
+    return {chave: "|".join(valores) for chave, valores in mapa.items()}
+
+
 async def criar_task(
     db: AsyncSession,
     session_id: str,
@@ -76,9 +89,10 @@ def run_compare(
     sheet_a: str,
     sheet_b: str,
     col_key: str,
+    user_id: Optional[str] = None,
 ):
     """Realiza a interseção entre duas planilhas em background"""
-    session = obter_sessao(session_id)
+    session = obter_sessao(session_id, user_id=user_id)
     if not session:
         _atualizar(task_id, status="error", error="Sessao expirada ou nao encontrada")
         return
@@ -177,10 +191,11 @@ def run_cross_validate(
     score_col_b: str,
     margin_percentage: float,
     higher_is_better: bool,
-    classification_threshold: float = 0.95
+    classification_threshold: float = 0.95,
+    user_id: Optional[str] = None,
 ):
     """Realiza a validacao cruzada entre duas planilhas com left join na b"""
-    session = obter_sessao(session_id)
+    session = obter_sessao(session_id, user_id=user_id)
     if not session:
         _atualizar(task_id, status="error", error="Sessao expirada ou nao encontrada")
         return
@@ -213,13 +228,29 @@ def run_cross_validate(
     try:
         _atualizar(task_id, status="running")
 
-        # Desduplica df_b (Target) mantendo o candidato de maior score por chave de espectro
-        df_b_clean = df_b.sort_values(score_col_b, ascending=not higher_is_better).drop_duplicates(subset=join_keys, keep="first")
+        # Scores numericos antes de ordenar: texto ordenaria "9" antes de "10"
+        df_b_num = df_b.copy()
+        df_b_num[score_col_b] = pd.to_numeric(df_b_num[score_col_b], errors="coerce")
+        df_a_num = df_a.copy()
+        df_a_num[score_col_a] = pd.to_numeric(df_a_num[score_col_a], errors="coerce")
+
+        # Melhor candidato alvo por espectro
+        df_b_clean = (
+            df_b_num.dropna(subset=[score_col_b])
+            .sort_values(score_col_b, ascending=not higher_is_better, kind="stable")
+            .drop_duplicates(subset=join_keys, keep="first")
+        )
+        # Melhor referencia por espectro: o alvo precisa superar a referencia mais forte
+        df_a_clean = (
+            df_a_num.dropna(subset=[score_col_a])
+            .sort_values(score_col_a, ascending=not higher_is_better, kind="stable")
+            .drop_duplicates(subset=join_keys, keep="first")
+        )
 
         # Mantem tudo de df_b_clean (Rodada 2 - Variante) e traz os scores de df_a (Rodada 1 - Selvagem)
         df_resultado = pd.merge(
             df_b_clean,
-            df_a,
+            df_a_clean,
             on=join_keys,
             how="left",
             suffixes=("_R2", "_R1")
@@ -234,23 +265,21 @@ def run_cross_validate(
         if actual_score_a not in df_resultado.columns:
             actual_score_a = score_col_a
 
-        # Preenche NaN no score de referencia (A) com 0
-        df_resultado[actual_score_a] = pd.to_numeric(df_resultado[actual_score_a], errors='coerce').fillna(0)
-        df_resultado[actual_score_b] = pd.to_numeric(df_resultado[actual_score_b], errors='coerce')
+        # Espectro sem referencia em R1 segue a regra anterior (referencia 0), agora explicitada
+        tem_ref = df_resultado[actual_score_a].notna()
+        df_resultado["Reference_Status"] = tem_ref.map({True: "com_referencia", False: "sem_referencia"})
+        score_ref = df_resultado[actual_score_a].fillna(0)
 
-        # Drop rows where target score (B) is NaN
-        df_resultado = df_resultado.dropna(subset=[actual_score_b])
-
-        # Calcula metricas exploratorias de comparacao
-        ref_series_non_zero = df_resultado[actual_score_a].replace(0, pd.NA)
-        df_resultado["Score_Difference"] = df_resultado[actual_score_b] - df_resultado[actual_score_a]
-        df_resultado["Score_Ratio"] = (df_resultado[actual_score_b] / ref_series_non_zero).fillna(0).round(4)
-        df_resultado["Score_Gain_Percent"] = (((df_resultado[actual_score_b] - df_resultado[actual_score_a]) / ref_series_non_zero) * 100).fillna(0).round(2)
+        # Metricas exploratorias; razao e ganho ficam vazios sem referencia ou com referencia zero
+        ref_series_non_zero = df_resultado[actual_score_a].where(df_resultado[actual_score_a] != 0)
+        df_resultado["Score_Difference"] = df_resultado[actual_score_b] - score_ref
+        df_resultado["Score_Ratio"] = (df_resultado[actual_score_b] / ref_series_non_zero).round(4)
+        df_resultado["Score_Gain_Percent"] = (((df_resultado[actual_score_b] - ref_series_non_zero) / ref_series_non_zero) * 100).round(2)
 
         if higher_is_better:
-            mask = df_resultado[actual_score_b] > df_resultado[actual_score_a] * (1 + (margin_percentage / 100))
+            mask = df_resultado[actual_score_b] > score_ref * (1 + (margin_percentage / 100))
         else:
-            mask = df_resultado[actual_score_b] < df_resultado[actual_score_a] * (1 - (margin_percentage / 100))
+            mask = df_resultado[actual_score_b] < score_ref * (1 - (margin_percentage / 100))
 
         if classification_threshold is not None:
             if higher_is_better:
@@ -308,7 +337,11 @@ def run_cross_validate(
 
                 s_b = df_resultado[col_b_l].apply(parse_clean_set)
                 s_a = df_resultado[col_a_l].apply(parse_clean_set)
-                overlap_mask = [len(sb.intersection(sa)) > 0 if (sb and sa) else True for sb, sa in zip(s_b, s_a)]
+                # Com referencia, exige intersecao nao vazia; sem referencia o criterio nao se aplica
+                overlap_mask = [
+                    len(sb.intersection(sa)) > 0 if ref else True
+                    for sb, sa, ref in zip(s_b, s_a, tem_ref)
+                ]
                 mask = mask & pd.Series(overlap_mask, index=df_resultado.index)
 
         df_filtrado = df_resultado[mask].copy()
@@ -324,11 +357,15 @@ def run_cross_validate(
             
             if seq_col_db:
                 # procura col seq no filtrado
+                # Depois do merge a sequencia do alvo pode ter sufixo _R2
                 res_cols_lower = {c.lower(): c for c in df_filtrado.columns}
                 seq_col_res = None
                 for cand in ["peptidesequence", "sequence", "peptide", "seq"]:
-                    if cand in res_cols_lower:
-                        seq_col_res = res_cols_lower[cand]
+                    for nome in (cand, cand + "_r2"):
+                        if nome in res_cols_lower:
+                            seq_col_res = res_cols_lower[nome]
+                            break
+                    if seq_col_res:
                         break
                 
                 if seq_col_res:
@@ -337,7 +374,7 @@ def run_cross_validate(
                     mapping_snp = {}
                     
                     prot_col_db = None
-                    for cand in ["theproteinlocci", "protein_id", "protein", "locus", "id"]:
+                    for cand in ["theproteinlocci", "proteinid", "protein_id", "protein", "locus", "id"]:
                         if cand in db_cols_lower:
                             prot_col_db = db_cols_lower[cand]
                             break
@@ -348,11 +385,12 @@ def run_cross_validate(
                             snp_col_db = db_cols_lower[cand]
                             break
                             
+                    # Peptideo com varias origens lista todas, separadas por '|'
                     if prot_col_db:
-                        mapping_prot = session.dbpepmutref.drop_duplicates(subset=[seq_col_db]).set_index(seq_col_db)[prot_col_db].to_dict()
+                        mapping_prot = mapear_multiplas_origens(session.dbpepmutref, seq_col_db, prot_col_db)
                         df_filtrado["Protein_ID_Mapped"] = df_filtrado[seq_col_res].map(mapping_prot)
                     if snp_col_db:
-                        mapping_snp = session.dbpepmutref.drop_duplicates(subset=[seq_col_db]).set_index(seq_col_db)[snp_col_db].to_dict()
+                        mapping_snp = mapear_multiplas_origens(session.dbpepmutref, seq_col_db, snp_col_db)
                         df_filtrado["SNP_ID_Mapped"] = df_filtrado[seq_col_res].map(mapping_snp)
 
         nome_base = f"crossval_{sheet_b}"

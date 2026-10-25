@@ -1,5 +1,11 @@
 import re
-from app.processors.utils import amino_hash, parse_hgvs_input_line
+import logging
+from app.processors.utils import (
+    amino_hash, codigo_aminoacido, parse_hgvs_input_line, write_fasta, write_relation_header,
+    write_relation_row
+)
+
+logger = logging.getLogger(__name__)
 
 def _parse_missense_line(lin: str):
     """
@@ -67,12 +73,14 @@ def process_missense(input_file: str, ref_fasta: str, output_fasta: str, output_
 
     concat_peptideo = ""
     prev_id = None
+    resumo = {"aceitas": 0, "rejeitadas": []}
 
     with open(input_file, 'r') as DBSNP, \
          open(output_fasta, 'w') as DBSAIDA, \
          open(output_tsv, 'w') as DBRELACAO, \
          open(dbfinal_path, 'w') as DBFINAL:
-        
+
+        write_relation_header(DBRELACAO)
         for lin in DBSNP:
             parsed = _parse_missense_line(lin)
             if not parsed:
@@ -80,11 +88,23 @@ def process_missense(input_file: str, ref_fasta: str, output_fasta: str, output_
 
             id_, snp, ref, pos, alt, mutacao = parsed
 
+            if id_ not in hash_proteinas:
+                resumo["rejeitadas"].append((lin.strip(), f"proteina {id_} ausente na referencia"))
+                continue
+            aminoacidos = hash_proteinas[id_].upper()
+            if pos > len(aminoacidos) or pos < 1:
+                resumo["rejeitadas"].append((lin.strip(), f"posicao {pos} fora da proteina ({len(aminoacidos)} aa)"))
+                continue
+            ref_codigo = codigo_aminoacido(ref)
+            if ref_codigo is None or ref_codigo != aminoacidos[pos - 1]:
+                resumo["rejeitadas"].append(
+                    (lin.strip(), f"WT informado {ref or '?'} difere da referencia {aminoacidos[pos - 1]} na posicao {pos}")
+                )
+                continue
+            resumo["aceitas"] += 1
+
             if id_ in hash_proteinas:
-                aminoacidos = hash_proteinas[id_].upper()
-                if pos > len(aminoacidos) or pos < 1:
-                    continue
-                
+
                 alt_code = amino_hash.get(alt, alt).upper()
                 if alt_code in ['Z', '*', 'TER']:
                     alt_code = 'Z'
@@ -121,19 +141,25 @@ def process_missense(input_file: str, ref_fasta: str, output_fasta: str, output_
                         if 7 <= len(pepmutado) <= 35:
                             pepref = aminoacidos[pep_start:pep_start+len(pepmutado)]
                             
-                            DBSAIDA.write(f">{id_}\n{pepmutado}\n")
-                            
+                            write_fasta(DBSAIDA, id_, pepmutado)
+
                             if prev_id and prev_id != id_:
-                                DBFINAL.write(f">{prev_id}\n{concat_peptideo}\n")
+                                write_fasta(DBFINAL, prev_id, concat_peptideo)
                                 concat_peptideo = ""
-                            
+
                             prev_id = id_
                             concat_peptideo += pepmutado
-                            
-                            sitiopos_final = pep_start + 1 # 1-based pos in the protein
-                            DBRELACAO.write(f">{id_}\t{snp}\t{sitiopos_final}\t{mutacao}\t{pepref}\t{pepmutado}\n")
+
+                            write_relation_row(DBRELACAO, id_, snp, mutacao, pep_start + 1, pepmutado, pepref)
                         
                         break
 
         if prev_id:
-            DBFINAL.write(f">{prev_id}\n{concat_peptideo}\n")
+            write_fasta(DBFINAL, prev_id, concat_peptideo)
+
+    if resumo["rejeitadas"]:
+        logger.warning(
+            f"{len(resumo['rejeitadas'])} linha(s) rejeitada(s), {resumo['aceitas']} aceita(s): "
+            + "; ".join(f"{linha} ({motivo})" for linha, motivo in resumo["rejeitadas"][:20])
+        )
+    return resumo

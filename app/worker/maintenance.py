@@ -58,6 +58,21 @@ def reap_stuck_tasks():
                 task.status = "error"
                 task.error = "Heartbeat expirado / Excesso de tentativas do worker"
                 task.finished_at = datetime.now(timezone.utc)
+                if task.payload:
+                    try:
+                        import json
+                        p_data = json.loads(task.payload)
+                        if p_data.get("notify_email") and p_data.get("user_email"):
+                            from app.services.esm_service import despachar_notificacao_task
+                            despachar_notificacao_task(
+                                task_id=task.id,
+                                tipo="error",
+                                sheet_name=p_data.get("sheet_name", "analysis"),
+                                destinatario=p_data["user_email"],
+                                job_id=p_data.get("job_id")
+                            )
+                    except Exception as notif_err:
+                        logger.error(f"Reaper: erro ao notificar falha da task {task.id}: {notif_err}")
                 
         db.commit()
 

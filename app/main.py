@@ -4,6 +4,7 @@ from app.core.config import settings
 from app.api.routes import health, jobs, analysis, auth, processor
 from app.core.database import engine, Base
 from app.auth.security import get_current_user_id
+from sqlalchemy import text
 import asyncio
 import contextlib
 import logging
@@ -12,13 +13,20 @@ logger = logging.getLogger(__name__)
 
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: create tables with retry
+    # Startup: create tables with retry and advisory lock to prevent multi-worker race conditions
     logger.info("Attempting to connect to database to create tables...")
     max_retries = 15
     for attempt in range(1, max_retries + 1):
         try:
             async with engine.begin() as conn:
-                await conn.run_sync(Base.metadata.create_all)
+                if conn.dialect.name == "postgresql":
+                    await conn.execute(text("SELECT pg_advisory_lock(718293)"))
+                    try:
+                        await conn.run_sync(Base.metadata.create_all)
+                    finally:
+                        await conn.execute(text("SELECT pg_advisory_unlock(718293)"))
+                else:
+                    await conn.run_sync(Base.metadata.create_all)
                 logger.info("Tables verified/created successfully!")
                 break
         except Exception as e:

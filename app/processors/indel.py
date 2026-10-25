@@ -1,5 +1,11 @@
 import re
-from app.processors.utils import amino_hash, parse_hgvs_input_line
+import logging
+from app.processors.utils import (
+    amino_hash, codigo_aminoacido, parse_hgvs_input_line, write_fasta, write_relation_header,
+    write_relation_row
+)
+
+logger = logging.getLogger(__name__)
 
 RE_INDEL_DEL_SINGLE = re.compile(r"^p\.([a-zA-Z]+)(\d+)del$", re.IGNORECASE)
 RE_INDEL_DEL_RANGE  = re.compile(r"^p\.([a-zA-Z]+)(\d+)_([a-zA-Z]+)(\d+)del$", re.IGNORECASE)
@@ -28,6 +34,16 @@ def _parse_indel_line(lin: str):
             pos2 = int(m.group(4))
             return np, rs_id, ref, pos1, pos2, None, "del", None, []
 
+        # delins antes de ins: o padrao de insercao tambem casaria "delins"
+        m = RE_INDEL_DELINS.match(hgvs)
+        if m:
+            ref = m.group(1)
+            pos1 = int(m.group(2))
+            pos2 = int(m.group(4)) if m.group(4) else pos1
+            ins_str = m.group(5)
+            ins_aas = [ins_str[i:i+3] for i in range(0, len(ins_str), 3)] if len(ins_str) % 3 == 0 else list(ins_str)
+            return np, rs_id, ref, pos1, pos2, None, "delins", None, ins_aas
+
         m = RE_INDEL_INS.match(hgvs)
         if m:
             ref = m.group(1)
@@ -36,14 +52,6 @@ def _parse_indel_line(lin: str):
             ins_str = m.group(5)
             ins_aas = [ins_str[i:i+3] for i in range(0, len(ins_str), 3)] if len(ins_str) % 3 == 0 else list(ins_str)
             return np, rs_id, ref, pos1, pos2, None, "ins", None, ins_aas
-
-        m = RE_INDEL_DELINS.match(hgvs)
-        if m:
-            ref = m.group(1)
-            pos1 = int(m.group(2))
-            ins_str = m.group(5)
-            ins_aas = [ins_str[i:i+3] for i in range(0, len(ins_str), 3)] if len(ins_str) % 3 == 0 else list(ins_str)
-            return np, rs_id, ref, pos1, "del", "ins", None, None, ins_aas
 
     linhas = lin.split("\t")
     if len(linhas) >= 5:
@@ -110,31 +118,53 @@ def process_indel(
     output_tsv: str,
     output_dbfinal: str,
 ):
-    """Processa mutacoes Indel usando referencia NP"""
+    """Processa mutacoes Indel usando referencia NP
+
+    Retorna resumo com quantidade de linhas aceitas e rejeitadas com motivo
+    """
     hash_proteinas = _carregar_proteinas(ref_fasta)
     prev_id = None
     concat_peptideo = ""
+    resumo = {"aceitas": 0, "rejeitadas": []}
 
     with open(input_file, "r") as DBSNP, \
          open(output_fasta, "w") as DBSAIDA, \
          open(output_tsv, "w") as DBRELACAO, \
          open(output_dbfinal, "w") as DBFINAL:
 
+        write_relation_header(DBRELACAO)
         for lin in DBSNP:
             parsed = _parse_indel_line(lin)
             if not parsed:
                 continue
 
             np, snp_id, ref, pos1, var, alt, indel, tipo, extra_aas = parsed
+            # Texto da mutacao para a relacao: HGVS quando houver, senao a linha original
+            _, hgvs_txt, _ = parse_hgvs_input_line(lin)
+            mutacao = hgvs_txt or lin.strip()
 
-            if prev_id and prev_id != np:
-                DBFINAL.write(f">{prev_id}\n{concat_peptideo}\n")
-                concat_peptideo = ""
-
+            # Referencia e validada antes de mudar de grupo no dbfinal
             if np not in hash_proteinas:
+                resumo["rejeitadas"].append((lin.strip(), f"proteina {np} ausente na referencia"))
                 continue
 
             aminoacidos = hash_proteinas[np]
+            fim = var if isinstance(var, int) else pos1
+            if pos1 < 1 or fim < pos1 or fim > len(aminoacidos):
+                resumo["rejeitadas"].append((lin.strip(), f"posicao fora da proteina ({len(aminoacidos)} aa)"))
+                continue
+            ref_codigo = codigo_aminoacido(ref)
+            if ref_codigo is not None and ref_codigo != aminoacidos[pos1 - 1].upper():
+                resumo["rejeitadas"].append(
+                    (lin.strip(), f"WT informado {ref} difere da referencia {aminoacidos[pos1 - 1]} na posicao {pos1}")
+                )
+                continue
+
+            if prev_id and prev_id != np:
+                if concat_peptideo:
+                    write_fasta(DBFINAL, prev_id, concat_peptideo)
+                concat_peptideo = ""
+            resumo["aceitas"] += 1
 
             # Caso 1: delecao simples
             if var == "del" and alt is None:
@@ -144,14 +174,12 @@ def process_indel(
                     if not re.search(r"[a-z]+", pep):
                         continue
                     pep_pos = aminoacidos.index(pep)
-                    aa = amino_hash.get(ref, ref[0].upper())
+                    aa = hash_proteinas[np][pos1 - 1]
                     pepref = pep.replace("x", aa)
                     pep = pep.replace("x", "")
-                    if pos1 == 1:
-                        pep += pep[1:]
                     if 7 <= len(pep) <= 35:
-                        DBSAIDA.write(f"{np}\n{pep}\n")
-                        DBRELACAO.write(f"{np}\t{snp_id}\t{pep_pos}\n{pepref}\t{pep}\n")
+                        write_fasta(DBSAIDA, np, pep)
+                        write_relation_row(DBRELACAO, np, snp_id, mutacao, pep_pos + 1, pep, pepref)
                         concat_peptideo += pep
 
             # Caso 2: delecao e insercao
@@ -172,8 +200,6 @@ def process_indel(
                             continue
                     if re.search(r"[rk]", pep):
                         pep = _sitio_triptico(pep)
-                    if pos1 == 1:
-                        pep += pep[1:]
                     peptideos = list(referencia)
                     peptideos[pos1 - 1] = peptideos[pos1 - 1].lower()
                     referencia_marcada = "".join(peptideos)
@@ -183,11 +209,11 @@ def process_indel(
                         if re.search(r"[a-z]", ref_pep):
                             pepref = ref_pep
                     if pep and 7 <= len(pep) <= 35:
-                        DBSAIDA.write(f"{np}\n{pep}\n")
+                        write_fasta(DBSAIDA, np, pep)
                         for p_match in re.finditer(r"([^RK]+[RK]?)", pep, re.IGNORECASE):
                             p = p_match.group(1)
-                            pep_pos = 0 if pos1 == 1 else aminoacidos.find(p)
-                            DBRELACAO.write(f"{np}\t{snp_id}\t{pep_pos}\n{pepref}\t{p}\n")
+                            pep_pos = aminoacidos.find(p)
+                            write_relation_row(DBRELACAO, np, snp_id, mutacao, pep_pos + 1, p, pepref)
                         concat_peptideo += pep
 
             # Caso 3: apenas insercao
@@ -209,14 +235,12 @@ def process_indel(
                             continue
                     if re.search(r"[rk]", pep):
                         pep = _sitio_triptico(pep)
-                    if pos1 == 1:
-                        pep += pep[1:]
                     if pep and 7 <= len(pep) <= 35:
-                        DBSAIDA.write(f"{np}\n{pep}\n")
+                        write_fasta(DBSAIDA, np, pep)
                         for p_match in re.finditer(r"([^RK]+[RK]?)", pep, re.IGNORECASE):
                             p = p_match.group(1)
-                            pep_pos = 0 if pos1 == 1 else aminoacidos.find(p)
-                            DBRELACAO.write(f"{np}\t{snp_id}\t{pep_pos}\n{pepref}\t{p}\n")
+                            pep_pos = aminoacidos.find(p)
+                            write_relation_row(DBRELACAO, np, snp_id, mutacao, pep_pos + 1, p, pepref)
                         concat_peptideo += pep
 
             # Caso 4: delecao de intervalo
@@ -240,11 +264,9 @@ def process_indel(
                         ref_pep = ref_match.group(1)
                         if re.search(r"[a-z]", ref_pep):
                             pepref = ref_pep
-                    if pos1 == 1:
-                        pep = pep[1:]
                     if 7 <= len(pep) <= 35:
-                        DBSAIDA.write(f"{np}\n{pep}\n")
-                        DBRELACAO.write(f"{np}\t{snp_id}\t{pep_pos}\n{pepref}\t{pep}\n")
+                        write_fasta(DBSAIDA, np, pep)
+                        write_relation_row(DBRELACAO, np, snp_id, mutacao, pep_pos + 1, pep, pepref)
                         concat_peptideo += pep
 
             # Caso 5: indel complexo (del + ins de intervalo)
@@ -268,8 +290,6 @@ def process_indel(
                             continue
                     if re.search(r"[rk]", pep):
                         pep = _sitio_triptico(pep)
-                    if pos1 == 1:
-                        pep += pep[1:]
                     peptideos = list(referencia)
                     peptideos[pos1 - 1] = peptideos[pos1 - 1].lower()
                     referencia_marcada = "".join(peptideos)
@@ -279,14 +299,21 @@ def process_indel(
                         if re.search(r"[a-z]", ref_pep):
                             pepref = ref_pep
                     if pep and 7 <= len(pep) <= 35:
-                        DBSAIDA.write(f"{np}\n{pep}\n")
+                        write_fasta(DBSAIDA, np, pep)
                         for p_match in re.finditer(r"([^RK]+[RK]?)", pep, re.IGNORECASE):
                             p = p_match.group(1)
-                            pep_pos = 0 if pos1 == 1 else aminoacidos.find(p)
-                            DBRELACAO.write(f"{np}\t{snp_id}\t{pep_pos}\n{pepref}\t{p}\n")
+                            pep_pos = aminoacidos.find(p)
+                            write_relation_row(DBRELACAO, np, snp_id, mutacao, pep_pos + 1, p, pepref)
                         concat_peptideo += pep
 
             prev_id = np
 
-        if prev_id:
-            DBFINAL.write(f">{prev_id}\n{concat_peptideo}\n")
+        if prev_id and concat_peptideo:
+            write_fasta(DBFINAL, prev_id, concat_peptideo)
+
+    if resumo["rejeitadas"]:
+        logger.warning(
+            f"{len(resumo['rejeitadas'])} linha(s) rejeitada(s), {resumo['aceitas']} aceita(s): "
+            + "; ".join(f"{linha} ({motivo})" for linha, motivo in resumo["rejeitadas"][:20])
+        )
+    return resumo

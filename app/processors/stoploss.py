@@ -1,5 +1,11 @@
 import re
-from app.processors.utils import load_nm_cds_positions, strip_version, CODON_TABLE, parse_hgvs_input_line
+import logging
+from app.processors.utils import (
+    CODON_TABLE, parse_hgvs_input_line, write_fasta, write_relation_header, write_relation_row,
+    load_transcripts_versioned, load_nm_cds_versioned, resolve_transcript
+)
+
+logger = logging.getLogger(__name__)
 
 STOP_CODONS = {"TAA", "TAG", "TGA"}
 RE_CDS_SNP = re.compile(r"^c\.(\d+)([ACGT])>([ACGT])$", re.IGNORECASE)
@@ -83,46 +89,43 @@ def process_stoploss(
     Processa mutacoes Stop-Loss usando transcritos NM.
     Gera 2 saidas: dbsaida (peptideo mutado) e relacao (dbpepmutref).
     """
-    nm_cds = load_nm_cds_positions(nm_cds_path)
-
-    # carrega transcritos NM do FASTA
-    transcritos: dict = {}
-    current_nm = None
-    with open(ref_fasta_nm, "r") as f:
-        for line in f:
-            line = line.strip().replace("\r", "")
-            if not line:
-                continue
-            if line.startswith(">"):
-                header = line[1:].split()
-                if header:
-                    current_nm = strip_version(header[0])
-                    transcritos.setdefault(current_nm, "")
-            elif current_nm is not None:
-                transcritos[current_nm] += line
+    nm_cds = load_nm_cds_versioned(nm_cds_path)
+    transcritos = load_transcripts_versioned(ref_fasta_nm)
+    resumo = {"aceitas": 0, "rejeitadas": [], "substituicoes": []}
 
     with open(input_file, "r") as src, \
          open(output_fasta, "w") as out_f, \
          open(output_relacao, "w") as rel_f:
 
+        write_relation_header(rel_f)
         for raw in src:
             acc, hgvs, rs_id = parse_hgvs_input_line(raw)
             if not acc or not hgvs:
                 continue
 
-            nm_id = strip_version(acc)
+            linha = raw.strip()
             parsed = _parse_snp_hgvs(hgvs)
             if parsed is None:
                 continue
             cds_pos, ref, alt = parsed
 
-            if nm_id not in nm_cds or nm_id not in transcritos:
+            escolha = resolve_transcript(acc, transcritos, nm_cds)
+            if escolha is None:
+                resumo["rejeitadas"].append((linha, f"transcrito {acc} sem sequencia ou CDS na referencia"))
                 continue
+            if escolha["substituida"]:
+                resumo["substituicoes"].append(
+                    (linha, f"{acc} ausente na referencia; usada a versao {acc.split('.')[0]}.{escolha['usada']}")
+                )
 
-            np_id, cds_start, cds_end = nm_cds[nm_id]
+            np_id, cds_start, cds_end = escolha["cds"]
+            nucleotides = escolha["sequencia"]
+            if cds_pos < 1 or cds_start < 1 or cds_end > len(nucleotides):
+                resumo["rejeitadas"].append((linha, "posicao ou CDS fora do transcrito"))
+                continue
             orf = cds_start - 1
             abs_pos = cds_start + cds_pos - 2
-            nucleotides = transcritos[nm_id]
+            resumo["aceitas"] += 1
 
             mutated = _apply_snp(nucleotides, abs_pos, ref, alt)
             if mutated is None:
@@ -151,6 +154,11 @@ def process_stoploss(
             m = re.search(r"([^RK]+(R|K|$))", ref_sub)
             pep_ref = m.group(1) if m else ref_sub
 
-            out_f.write(f"{np_id}\n")
-            out_f.write(f"{pep}\n")
-            rel_f.write(f"{np_id}\t{rs_id}\t{pep_abs}\n{pep_ref}\t{pep}\n")
+            write_fasta(out_f, np_id, pep)
+            write_relation_row(rel_f, np_id, rs_id, hgvs, pep_abs + 1, pep, pep_ref)
+
+    for linha, nota in resumo["substituicoes"]:
+        logger.warning(f"Stoploss: {nota} ({linha})")
+    if resumo["rejeitadas"]:
+        logger.warning(f"Stoploss: {len(resumo['rejeitadas'])} linha(s) rejeitada(s), {resumo['aceitas']} aceita(s)")
+    return resumo

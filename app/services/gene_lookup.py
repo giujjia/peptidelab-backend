@@ -14,49 +14,65 @@ STORAGE_DIR = os.path.join(PROJECT_ROOT, "storage")
 
 DB_PATH = os.path.join(STORAGE_DIR, "data", "id_mappings.db")
 _gene_cache: Dict[str, str] = {}
+_cache_assinatura: Optional[tuple] = None
 _thread_pool = ThreadPoolExecutor(max_workers=5)
+
+
+class GeneReferenceUnavailable(Exception):
+    """Referencia de genes ausente ou ilegivel, diferente de ID sem correspondencia"""
+
+
+def _validar_cache() -> None:
+    # Cache vale apenas para a versao atual do arquivo de referencia
+    global _cache_assinatura
+    if not os.path.exists(DB_PATH):
+        raise GeneReferenceUnavailable(f"Referencia de genes nao encontrada em {DB_PATH}")
+    st = os.stat(DB_PATH)
+    assinatura = (DB_PATH, st.st_mtime, st.st_size)
+    if assinatura != _cache_assinatura:
+        _gene_cache.clear()
+        _cache_assinatura = assinatura
+
 
 def _obter_simbolo_gene_db(gi_id: str) -> Optional[str]:
     gi_id = str(gi_id).strip()
     if not gi_id or gi_id.lower() == "n/a":
         return None
 
+    _validar_cache()
     if gi_id in _gene_cache:
         return _gene_cache[gi_id]
 
-    if not os.path.exists(DB_PATH):
-        logger.warning(f"Banco de dados de IDs nao encontrado em {DB_PATH}")
-        return None
-
+    conn = None
     try:
         conn = sqlite3.connect(DB_PATH)
         cursor = conn.cursor()
-        
-        cursor.execute("SELECT symbol FROM gene_symbols WHERE accession = ?", (gi_id,))
-        row = cursor.fetchone()
-        
-        if not row:
-            base_id = gi_id.split(".")[0]
-            cursor.execute("SELECT symbol FROM gene_symbols WHERE accession_base = ?", (base_id,))
-            row = cursor.fetchone()
-            
-        conn.close()
-        
-        simbolo = row[0] if row else None
-        if simbolo:
-            _gene_cache[gi_id] = simbolo
-        return simbolo
 
-    except Exception as e:
-        logger.error(f"Erro ao buscar simbolo do gene para {gi_id}: {e}")
-        return None
+        cursor.execute("SELECT symbol FROM gene_symbols WHERE accession = ?", (gi_id,))
+        simbolos = [r[0] for r in cursor.fetchall()]
+
+        if not simbolos:
+            base_id = gi_id.split(".")[0]
+            cursor.execute("SELECT symbol FROM gene_symbols WHERE accession_base = ? ORDER BY accession", (base_id,))
+            simbolos = [r[0] for r in cursor.fetchall()]
+    except sqlite3.Error as e:
+        raise GeneReferenceUnavailable(f"Referencia de genes ilegivel: {e}") from e
+    finally:
+        if conn is not None:
+            conn.close()
+
+    # Versoes diferentes do accession com simbolos distintos ficam todas listadas
+    distintos = list(dict.fromkeys(s for s in simbolos if s))
+    simbolo = "|".join(distintos) if distintos else None
+    if simbolo:
+        _gene_cache[gi_id] = simbolo
+    return simbolo
+
 
 async def get_gene_symbol(gi_id: str) -> Optional[str]:
-    if str(gi_id).strip() in _gene_cache:
-        return _gene_cache[str(gi_id).strip()]
-        
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(_thread_pool, _obter_simbolo_gene_db, gi_id)
+
 
 async def locci_to_gene_symbols(protein_locci: str) -> str:
     if pd.isna(protein_locci) or not protein_locci:

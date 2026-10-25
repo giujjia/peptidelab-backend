@@ -128,7 +128,48 @@ class TestSprint4Worker(unittest.TestCase):
             col_new_aa="new",
             user_email=None,
             notify_email=False,
-            job_id=None
+            job_id=None,
+            user_id=None
+        )
+
+    @patch("app.worker.job_runner.SyncSessionLocal")
+    @patch("app.worker.job_runner.run_esm_analysis")
+    def test_run_async_task_esm_authenticated(self, mock_run_esm, mock_sync_session):
+        mock_sync_session.return_value = self.SessionLocal()
+        payload = {
+            "sheet_name": "sheet1",
+            "col_sequence": "seq",
+            "col_position": "pos",
+            "col_old_aa": "old",
+            "col_new_aa": "new"
+        }
+
+        with self.SessionLocal() as db:
+            task = AsyncTask(
+                id="task-esm-auth-123",
+                user_id=str(self.test_user_id),
+                task_type="esm",
+                session_id="session-auth-123",
+                status="pending",
+                payload=json.dumps(payload)
+            )
+            db.add(task)
+            db.commit()
+
+        run_async_task_by_id("task-esm-auth-123")
+
+        mock_run_esm.assert_called_once_with(
+            task_id="task-esm-auth-123",
+            session_id="session-auth-123",
+            sheet_name="sheet1",
+            col_sequence="seq",
+            col_position="pos",
+            col_old_aa="old",
+            col_new_aa="new",
+            user_email=None,
+            notify_email=False,
+            job_id=None,
+            user_id=str(self.test_user_id)
         )
 
     @patch("app.worker.maintenance.SyncSessionLocal")
@@ -291,4 +332,225 @@ class TestSprint4Worker(unittest.TestCase):
 
             # Valida que o usuário com 30 dias de soft-delete foi preservado
             self.assertIsNotNone(db.get(User, active_id))
+
+    @patch("app.services.esm_service.SyncSessionLocal")
+    @patch("app.services.esm_service.enviar_email_conclusao_task_sync")
+    def test_despachar_notificacao_sucesso_e_idempotencia(self, mock_email, mock_sync_db):
+        """Dispara notificação com sucesso e previne duplicação se chamada novamente"""
+        mock_sync_db.return_value = self.SessionLocal()
+        mock_email.return_value = True
+
+        from app.services.esm_service import despachar_notificacao_task
+
+        with self.SessionLocal() as db:
+            task = AsyncTask(
+                id="task-idemp-1",
+                task_type="esm",
+                session_id="sess-idemp",
+                status="done"
+            )
+            db.add(task)
+            db.commit()
+
+        # 1ª chamada: deve enviar o e-mail
+        res1 = despachar_notificacao_task(
+            task_id="task-idemp-1",
+            tipo="done",
+            sheet_name="sheet1",
+            destinatario="worker_test@peptidelab.com",
+            total_linhas=10
+        )
+        self.assertTrue(res1)
+        self.assertEqual(mock_email.call_count, 1)
+
+        # Valida que o estado 'sent' foi gravado em result_metadata
+        with self.SessionLocal() as db:
+            t = db.get(AsyncTask, "task-idemp-1")
+            meta = json.loads(t.result_metadata)
+            self.assertEqual(meta["notification"]["status"], "sent")
+            self.assertIsNotNone(meta["notification"]["sent_at"])
+
+        # 2ª chamada: deve ser ignorada por idempotência sem chamar a API do Resend de novo
+        res2 = despachar_notificacao_task(
+            task_id="task-idemp-1",
+            tipo="done",
+            sheet_name="sheet1",
+            destinatario="worker_test@peptidelab.com",
+            total_linhas=10
+        )
+        self.assertTrue(res2)
+        self.assertEqual(mock_email.call_count, 1)  # Permanece 1!
+
+    @patch("app.services.esm_service.SyncSessionLocal")
+    @patch("app.services.esm_service.enviar_email_conclusao_task_sync")
+    def test_despachar_notificacao_falha_do_provedor_persiste_status_sem_excecao(self, mock_email, mock_sync_db):
+        """Se o provedor Resend falhar nas 2 tentativas, salva status 'failed' sem lançar exceção"""
+        mock_sync_db.return_value = self.SessionLocal()
+        mock_email.return_value = False  # Simula erro de envio
+
+        from app.services.esm_service import despachar_notificacao_task
+
+        with self.SessionLocal() as db:
+            task = AsyncTask(
+                id="task-provider-err",
+                task_type="esm",
+                session_id="sess-err",
+                status="done"
+            )
+            db.add(task)
+            db.commit()
+
+        res = despachar_notificacao_task(
+            task_id="task-provider-err",
+            tipo="done",
+            sheet_name="sheet1",
+            destinatario="worker_test@peptidelab.com",
+            total_linhas=5
+        )
+        self.assertFalse(res)
+        # Deve ter tentado 2 vezes
+        self.assertEqual(mock_email.call_count, 2)
+
+        with self.SessionLocal() as db:
+            t = db.get(AsyncTask, "task-provider-err")
+            meta = json.loads(t.result_metadata)
+            self.assertEqual(meta["notification"]["status"], "failed")
+            self.assertEqual(meta["notification"]["attempts"], 2)
+
+    @patch("app.worker.job_runner.SyncSessionLocal")
+    @patch("app.worker.job_runner.run_esm_analysis")
+    @patch("app.services.esm_service.despachar_notificacao_task")
+    def test_worker_falha_transitoria_retentativa_sem_email_prematuro(
+        self, mock_notif, mock_run_esm, mock_sync_session
+    ):
+        """Falha transitória com attempts < max_attempts reseta para pending e NÃO envia e-mail"""
+        mock_sync_session.return_value = self.SessionLocal()
+        mock_run_esm.side_effect = RuntimeError("Falha transitória de GPU/Rede")
+
+        payload = {
+            "sheet_name": "sheet1",
+            "col_sequence": "seq",
+            "col_position": "pos",
+            "col_old_aa": "old",
+            "col_new_aa": "new",
+            "notify_email": True,
+            "user_email": "worker_test@peptidelab.com"
+        }
+
+        with self.SessionLocal() as db:
+            task = AsyncTask(
+                id="task-transient-1",
+                task_type="esm",
+                session_id="sess-transient",
+                status="running",
+                attempts=1,
+                max_attempts=3,
+                payload=json.dumps(payload)
+            )
+            db.add(task)
+            db.commit()
+
+        run_async_task_by_id("task-transient-1")
+
+        with self.SessionLocal() as db:
+            updated_task = db.get(AsyncTask, "task-transient-1")
+            self.assertEqual(updated_task.status, "pending")
+            self.assertIsNone(updated_task.started_at)
+            self.assertIsNone(updated_task.heartbeat_at)
+
+        # Não pode ter enviado e-mail de falha prematuro
+        mock_notif.assert_not_called()
+
+    @patch("app.worker.job_runner.SyncSessionLocal")
+    @patch("app.worker.job_runner.run_esm_analysis")
+    @patch("app.services.esm_service.despachar_notificacao_task")
+    def test_worker_falha_definitiva_com_notificacao(
+        self, mock_notif, mock_run_esm, mock_sync_session
+    ):
+        """Falha definitiva quando attempts >= max_attempts marca como error e envia notificação"""
+        mock_sync_session.return_value = self.SessionLocal()
+        mock_run_esm.side_effect = RuntimeError("Falha irrecuperável")
+
+        payload = {
+            "sheet_name": "sheet1",
+            "col_sequence": "seq",
+            "col_position": "pos",
+            "col_old_aa": "old",
+            "col_new_aa": "new",
+            "notify_email": True,
+            "user_email": "worker_test@peptidelab.com"
+        }
+
+        with self.SessionLocal() as db:
+            task = AsyncTask(
+                id="task-fatal-1",
+                task_type="esm",
+                session_id="sess-fatal",
+                status="running",
+                attempts=3,
+                max_attempts=3,
+                payload=json.dumps(payload)
+            )
+            db.add(task)
+            db.commit()
+
+        run_async_task_by_id("task-fatal-1")
+
+        with self.SessionLocal() as db:
+            updated_task = db.get(AsyncTask, "task-fatal-1")
+            self.assertEqual(updated_task.status, "error")
+            self.assertIn("Falha irrecuperável", updated_task.error)
+            self.assertIsNotNone(updated_task.finished_at)
+
+        # Deve disparar e-mail de falha definitiva
+        mock_notif.assert_called_once_with(
+            task_id="task-fatal-1",
+            tipo="error",
+            sheet_name="sheet1",
+            destinatario="worker_test@peptidelab.com",
+            job_id=None
+        )
+
+    @patch("app.services.esm_service.SyncSessionLocal")
+    def test_metricas_execucao_registradas_em_result_metadata(self, mock_sync_db):
+        """Métricas de fila (queue_time), execução e total são calculadas e gravadas em result_metadata"""
+        mock_sync_db.return_value = self.SessionLocal()
+        from app.services.esm_service import _registrar_metricas_finais
+        from datetime import timezone
+
+        t_now = datetime.now(timezone.utc)
+        t_created = t_now - timedelta(seconds=15)
+        t_started = t_now - timedelta(seconds=10)
+
+        with self.SessionLocal() as db:
+            task = AsyncTask(
+                id="task-metrics-1",
+                task_type="esm",
+                session_id="sess-metrics",
+                status="running",
+                attempts=2,
+                max_attempts=3,
+                created_at=t_created,
+                started_at=t_started
+            )
+            db.add(task)
+            db.commit()
+
+        _registrar_metricas_finais("task-metrics-1", status="done", progress=100)
+
+        with self.SessionLocal() as db:
+            t = db.get(AsyncTask, "task-metrics-1")
+            self.assertEqual(t.status, "done")
+            self.assertEqual(t.progress, 100)
+            self.assertIsNotNone(t.finished_at)
+
+            meta = json.loads(t.result_metadata)
+            self.assertIn("metrics", meta)
+            m = meta["metrics"]
+            self.assertAlmostEqual(m["queue_time_seconds"], 5.0, delta=1.0)
+            self.assertAlmostEqual(m["execution_time_seconds"], 10.0, delta=1.0)
+            self.assertAlmostEqual(m["total_time_seconds"], 15.0, delta=1.0)
+            self.assertEqual(m["attempts"], 2)
+            self.assertEqual(m["max_attempts"], 3)
+
 

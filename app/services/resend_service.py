@@ -12,7 +12,8 @@ async def enviar_email_resend_api(
     destinatario: str,
     assunto: str,
     html_content: str,
-    text_content: Optional[str] = None
+    text_content: Optional[str] = None,
+    idempotency_key: Optional[str] = None
 ) -> bool:
     """
     Envia e-mail utilizando a API oficial do Resend via HTTP.
@@ -45,6 +46,8 @@ async def enviar_email_resend_api(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json"
     }
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
 
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -57,7 +60,7 @@ async def enviar_email_resend_api(
                 logger.error(f"Erro 429 no Resend: Rate limit da API do Resend atingido ao enviar para '{destinatario}'.")
                 return False
             else:
-                logger.error(f"Erro na API Resend ({response.status_code}): {response.text}")
+                logger.error(f"Erro na API Resend ({response.status_code}) ao enviar para '{destinatario}'. Detalhe: {response.text}")
                 return False
     except Exception as e:
         logger.error(f"Exceção de rede/HTTP ao comunicar com Resend API para '{destinatario}': {e}")

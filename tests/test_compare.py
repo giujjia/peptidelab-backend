@@ -19,6 +19,8 @@ TestSessionLocal = sessionmaker(
     test_engine, class_=AsyncSession, expire_on_commit=False
 )
 
+from unittest.mock import patch
+
 class TestSprintF1(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
@@ -58,7 +60,8 @@ class TestSprintF1(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reset_resp.status_code, 400)
         self.assertIn("Token invalido ou expirado", reset_resp.json()["detail"])
 
-    async def test_session_ownership_cross_access(self):
+    @patch("app.api.routes.auth.enviar_email_verificacao")
+    async def test_session_ownership_cross_access(self, _mock_email):
         # 1. Registrar Usuário A
         reg_a = self.client.post(
             "/api/v1/auth/register",

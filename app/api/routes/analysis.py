@@ -16,9 +16,19 @@ from app.core.database import get_db
 from app.services.analysis_session import (
     criar_sessao, obter_sessao, remover_sessao, detectar_colunas
 )
-from app.services.gene_lookup import locci_to_gene_symbols
+from app.services.gene_lookup import locci_to_gene_symbols, GeneReferenceUnavailable
+from app.services.compare_service import mapear_multiplas_origens
+from app.core.rate_limiter import rate_limiter
+from app.services.analysis_limits import (
+    ler_planilha, validar_quantidade_arquivos, validar_volume, verificar_tarefas_ativas
+)
 
 logger = logging.getLogger(__name__)
+
+# Limites por IP: entrada de dados, edicoes sincronas e criacao de tarefas
+LIMITE_ENTRADA = [Depends(rate_limiter(limite=10, janela=60))]
+LIMITE_EDICAO = [Depends(rate_limiter(limite=30, janela=60))]
+LIMITE_TAREFA = [Depends(rate_limiter(limite=10, janela=60))]
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 EXAMPLE_DATA_PATH = os.path.join(PROJECT_ROOT, "app", "static", "examples", "analysis_example.xlsx")
@@ -27,7 +37,7 @@ COMPARE_EXAMPLE_B_PATH = os.path.join(PROJECT_ROOT, "app", "static", "examples",
 
 router = APIRouter()
 
-@router.post("/upload")
+@router.post("/upload", dependencies=LIMITE_ENTRADA)
 async def upload_analysis_file(
     files: List[UploadFile] = File(...),
     user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
@@ -35,6 +45,7 @@ async def upload_analysis_file(
     """Recebe Excel ou CSV, valida sheets, cria sessão (guest ou autenticada) e retorna sugestões"""
     if not files:
         raise HTTPException(status_code=400, detail="Nenhum arquivo enviado")
+    validar_quantidade_arquivos(files)
 
     from app.services.storage import save_upload_file
 
@@ -56,27 +67,37 @@ async def upload_analysis_file(
                 except ValueError as val_err:
                     raise HTTPException(status_code=400, detail=str(val_err))
 
+                def nome_unico(nome: str) -> str:
+                    # Mesma regra da importacao incremental: sufixo numerico em caso de colisao
+                    final, contador = nome, 1
+                    while final in sheets:
+                        final = f"{nome}_{contador}"
+                        contador += 1
+                    return final
+
                 try:
+                    lidas = await ler_planilha(ext, temp_path)
                     if ext == ".csv":
-                        df = pd.read_csv(temp_path)
                         sheet_name = f"{base_name}_data" if len(files) > 1 else "data"
-                        sheets[sheet_name] = df
+                        sheets[nome_unico(sheet_name)] = lidas[""]
                     else:
-                        sheets_raw = pd.read_excel(temp_path, sheet_name=None)
-                        for name, df in sheets_raw.items():
+                        for name, df in lidas.items():
                             sheet_name = f"{base_name}_{name.lower()}" if len(files) > 1 else name.lower()
-                            sheets[sheet_name] = df
+                            sheets[nome_unico(sheet_name)] = df
                 finally:
                     if os.path.exists(temp_path):
                         try:
                             os.remove(temp_path)
                         except Exception:
                             pass
+            except HTTPException:
+                raise
             except Exception as e:
                 raise HTTPException(status_code=400, detail=f"Erro ao processar {file.filename}: {str(e)}")
 
         if not sheets:
             raise HTTPException(status_code=400, detail="Nenhuma sheet encontrada nos arquivos enviados")
+        validar_volume(sheets)
 
         uid_str = str(user_id) if user_id else None
         session = criar_sessao(sheets, uid_str)
@@ -209,7 +230,7 @@ async def download_excel(
     )
 
 
-@router.post("/load-example")
+@router.post("/load-example", dependencies=LIMITE_ENTRADA)
 async def load_example_data(
     user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
 ):
@@ -242,7 +263,7 @@ async def load_example_data(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/load-compare-example")
+@router.post("/load-compare-example", dependencies=LIMITE_ENTRADA)
 async def load_compare_example_data(
     user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
 ):
@@ -281,7 +302,7 @@ async def load_compare_example_data(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/import-files")
+@router.post("/import-files", dependencies=LIMITE_ENTRADA)
 async def import_files_to_session(
     session_id: str = Form(...),
     files: List[UploadFile] = File(...),
@@ -290,6 +311,7 @@ async def import_files_to_session(
     """Importa novos arquivos Excel/CSV para dentro de uma sessao ja existente"""
     if not files:
         raise HTTPException(status_code=400, detail="Nenhum arquivo enviado")
+    validar_quantidade_arquivos(files)
 
     uid_str = str(user_id) if user_id else None
     session = obter_sessao(session_id, uid_str)
@@ -316,8 +338,9 @@ async def import_files_to_session(
                 raise HTTPException(status_code=400, detail=str(val_err))
 
             try:
+                lidas = await ler_planilha(ext, temp_path)
                 if ext == ".csv":
-                    df = pd.read_csv(temp_path)
+                    df = lidas[""]
                     sheet_name = f"{base_name}_data"
                     counter = 1
                     final_name = sheet_name
@@ -326,8 +349,7 @@ async def import_files_to_session(
                         counter += 1
                     new_sheets[final_name] = df
                 else:
-                    sheets_raw = pd.read_excel(temp_path, sheet_name=None)
-                    for name, df in sheets_raw.items():
+                    for name, df in lidas.items():
                         raw_sheet_name = f"{base_name}_{name.lower()}"
                         counter = 1
                         final_name = raw_sheet_name
@@ -344,6 +366,7 @@ async def import_files_to_session(
 
         if not new_sheets:
             raise HTTPException(status_code=400, detail="Nenhuma sheet valida encontrada nos arquivos")
+        validar_volume(new_sheets)
 
         # Salva as novas sheets na sessao existente
         for name, df in new_sheets.items():
@@ -560,7 +583,7 @@ class AddGenesRequest(BaseModel):
     sheet_name: str
     target_column: str
 
-@router.post("/add-genes")
+@router.post("/add-genes", dependencies=LIMITE_EDICAO)
 async def add_genes(
     req: AddGenesRequest,
     user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
@@ -605,6 +628,10 @@ async def add_genes(
             "message": f"Coluna 'Gene' adicionada com base em '{req.target_column}'",
             "data": data
         }
+    except GeneReferenceUnavailable as e:
+        # Sem referencia a anotacao existente e preservada
+        logger.error(f"Referencia de genes indisponivel: {e}")
+        raise HTTPException(status_code=503, detail="Gene reference database unavailable")
     except Exception as e:
         logger.error(f"Erro ao adicionar genes: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
@@ -612,15 +639,22 @@ async def add_genes(
 
 class AddProteinIdRequest(BaseModel):
     session_id: str
-    target_sheet: str
-    target_sequence_column: str
+    target_sheet: Optional[str] = None
+    sheet_name: Optional[str] = None
+    target_sequence_column: Optional[str] = None
+    target_column: Optional[str] = None
 
-@router.post("/add-protein-id")
+@router.post("/add-protein-id", dependencies=LIMITE_EDICAO)
 async def add_protein_id(
     req: AddProteinIdRequest,
     user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
 ):
     """Mapeia o Protein ID do banco mutado (dbpepmutref) para a sheet destino usando a Sequencia como chave"""
+    target_sheet = req.target_sheet or req.sheet_name
+    target_seq_col = req.target_sequence_column or req.target_column
+    if not target_sheet or not target_seq_col:
+        raise HTTPException(status_code=400, detail="Sheet e coluna alvo sao obrigatorios")
+
     uid_str = str(user_id) if user_id else None
     session = obter_sessao(req.session_id, uid_str)
     if not session:
@@ -629,15 +663,15 @@ async def add_protein_id(
     if session.dbpepmutref is None:
         raise HTTPException(status_code=400, detail="No Job connected. Connect a Job first to load the database.")
 
-    ts_name = req.target_sheet.lower()
+    ts_name = target_sheet.lower()
     if ts_name not in session.sheets:
-        raise HTTPException(status_code=404, detail=f"Target sheet '{req.target_sheet}' not found")
+        raise HTTPException(status_code=404, detail=f"Target sheet '{target_sheet}' not found")
 
     df_target = session.sheets[ts_name]
     df_db = session.dbpepmutref
 
-    if req.target_sequence_column not in df_target.columns:
-        raise HTTPException(status_code=400, detail=f"Column '{req.target_sequence_column}' not found in the current table")
+    if target_seq_col not in df_target.columns:
+        raise HTTPException(status_code=400, detail=f"Column '{target_seq_col}' not found in the current table")
 
     db_cols_lower = {c.lower(): c for c in df_db.columns}
     seq_col_db = None
@@ -647,7 +681,7 @@ async def add_protein_id(
             break
             
     prot_col_db = None
-    for cand in ["theproteinlocci", "protein_id", "protein", "locus", "id"]:
+    for cand in ["theproteinlocci", "proteinid", "protein_id", "protein", "locus", "id"]:
         if cand in db_cols_lower:
             prot_col_db = db_cols_lower[cand]
             break
@@ -656,14 +690,14 @@ async def add_protein_id(
         raise HTTPException(status_code=400, detail="Could not detect Sequence or Protein columns in the connected database.")
 
     try:
-        mapping = df_db.drop_duplicates(subset=[seq_col_db]).set_index(seq_col_db)[prot_col_db].to_dict()
-        protein_col = df_target[req.target_sequence_column].map(mapping)
+        mapping = mapear_multiplas_origens(df_db, seq_col_db, prot_col_db)
+        protein_col = df_target[target_seq_col].map(mapping)
         col_name = "TheProteinLocci"
         
         if col_name in df_target.columns:
             df_target[col_name] = protein_col
         else:
-            pos = df_target.columns.get_loc(req.target_sequence_column)
+            pos = df_target.columns.get_loc(target_seq_col)
             df_target.insert(pos + 1, col_name, protein_col)
             
         session.sheets[ts_name] = df_target
@@ -685,7 +719,7 @@ class RemoveContaminantsRequest(BaseModel):
     target_column: str
     keyword: str = "contaminant"
 
-@router.post("/remove-contaminants")
+@router.post("/remove-contaminants", dependencies=LIMITE_EDICAO)
 async def remove_contaminants(
     req: RemoveContaminantsRequest,
     user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
@@ -729,7 +763,7 @@ class FilterNumericRequest(BaseModel):
     operator: str
     threshold: float
 
-@router.post("/filter-numeric")
+@router.post("/filter-numeric", dependencies=LIMITE_EDICAO)
 async def filter_numeric(
     req: FilterNumericRequest,
     user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
@@ -813,7 +847,8 @@ class EsmRunRequest(BaseModel):
     notify_email: bool = False
     job_id: Optional[str] = None
 
-@router.post("/run-esm1v", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/run-esm1v", status_code=status.HTTP_202_ACCEPTED, dependencies=LIMITE_TAREFA)
+@router.post("/run-esm", status_code=status.HTTP_202_ACCEPTED, dependencies=LIMITE_TAREFA)
 async def run_esm1v(
     req: EsmRunRequest,
     user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
@@ -851,12 +886,15 @@ async def run_esm1v(
 
     # 2. Obter e-mail do usuario autenticado se solicitado
     user_email = None
+    notify_email = False
     if user_id:
         from app.models.user import User
         user = await db.get(User, user_id)
         if user:
             user_email = user.email
+            notify_email = bool(req.notify_email)
 
+    await verificar_tarefas_ativas(db, uid_str, req.session_id)
     task_id = await criar_task(
         db=db,
         session_id=req.session_id,
@@ -868,7 +906,7 @@ async def run_esm1v(
         total_rows=total_rows,
         user_id=uid_str,
         user_email=user_email,
-        notify_email=req.notify_email,
+        notify_email=notify_email,
         job_id=req.job_id
     )
 
@@ -905,6 +943,7 @@ async def get_task_status(
 
 
 @router.post("/task/{task_id}/cancel")
+@router.post("/cancel-esm/{task_id}")
 async def cancel_task(
     task_id: str,
     user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
@@ -943,7 +982,7 @@ class IdMappingRequest(BaseModel):
     sheet_name: str
     col_origin: str
 
-@router.post("/run-id-mapping")
+@router.post("/run-id-mapping", dependencies=LIMITE_TAREFA)
 async def run_id_mapping(
     req: IdMappingRequest,
     user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
@@ -963,6 +1002,7 @@ async def run_id_mapping(
         raise HTTPException(status_code=400, detail=f"Coluna '{req.col_origin}' nao encontrada na sheet")
 
     total_rows = len(df)
+    await verificar_tarefas_ativas(db, uid_str, req.session_id)
     task_id = await criar_id_task(
         db,
         req.session_id,
@@ -1000,7 +1040,7 @@ class CompareRequest(BaseModel):
     sheet_b: str
     col_key: str
 
-@router.post("/run-compare")
+@router.post("/run-compare", dependencies=LIMITE_TAREFA)
 async def run_compare(
     req: CompareRequest,
     user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
@@ -1019,6 +1059,7 @@ async def run_compare(
     if req.sheet_a == req.sheet_b:
         raise HTTPException(status_code=400, detail="As sheets precisam ser diferentes")
 
+    await verificar_tarefas_ativas(db, uid_str, req.session_id)
     task_id = await criar_compare_task(
         db,
         req.session_id,
@@ -1058,7 +1099,7 @@ class CrossValRequest(BaseModel):
     higher_is_better: bool = True
     classification_threshold: float = 0.95
 
-@router.post("/run-crossval")
+@router.post("/run-crossval", dependencies=LIMITE_TAREFA)
 async def run_crossval(
     req: CrossValRequest,
     user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
@@ -1080,6 +1121,7 @@ async def run_crossval(
     if not req.join_keys:
         raise HTTPException(status_code=400, detail="Ao menos uma join_key deve ser especificada")
 
+    await verificar_tarefas_ativas(db, uid_str, req.session_id)
     task_id = await criar_crossval_task(
         db,
         req.session_id,

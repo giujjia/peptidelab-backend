@@ -17,9 +17,26 @@ class Settings(BaseSettings):
     USER_STORAGE_QUOTA: int = 200 * 1024 * 1024
     REQUIRE_EMAIL_VERIFICATION: bool = False
 
+    # Origens cujo X-Real-IP e aceito (IPs ou redes CIDR separados por virgula)
+    TRUSTED_PROXIES: str = "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1/128"
+
+    # Limites de custo da Analysis Tool
+    ANALYSIS_MAX_FILES: int = 10
+    ANALYSIS_MAX_XLSX_UNCOMPRESSED: int = 100 * 1024 * 1024
+    ANALYSIS_MAX_ROWS: int = 500_000
+    ANALYSIS_MAX_CELLS: int = 10_000_000
+    TASKS_MAX_ACTIVE_USER: int = 3
+    TASKS_MAX_ACTIVE_GUEST_SESSION: int = 1
+    TASKS_MAX_ACTIVE_GLOBAL: int = 200
+
+    # Cota do Processor: Jobs ativos reservam saida estimada como multiplo da entrada
+    JOBS_MAX_ACTIVE_USER: int = 3
+    JOB_OUTPUT_RESERVE_FACTOR: int = 3
+    JOB_RETENTION_DAYS: int = 60
+
     # Resend & Email Limits Configuration
     RESEND_API_KEY: str = ""
-    EMAILS_FROM: str = "noreply@peptidelab.com"
+    EMAILS_FROM: str = "PeptideLab <noreply@peptidelab.win>"
     EMAIL_VERIFICATION_TOKEN_EXPIRY_HOURS: int = 24
     EMAIL_RESEND_COOLDOWN_SECONDS: int = 60
     EMAIL_RESEND_MAX_PER_DAY: int = 5

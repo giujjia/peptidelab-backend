@@ -148,6 +148,7 @@ def run_async_task_by_id(task_id: str):
             return
         task_type = task.task_type
         session_id = task.session_id
+        user_id = str(task.user_id) if task.user_id else None
         if task.payload:
             try:
                 payload_data = json.loads(task.payload)
@@ -171,14 +172,16 @@ def run_async_task_by_id(task_id: str):
                 col_new_aa=payload_data["col_new_aa"],
                 user_email=payload_data.get("user_email"),
                 notify_email=payload_data.get("notify_email", False),
-                job_id=payload_data.get("job_id")
+                job_id=payload_data.get("job_id"),
+                user_id=user_id,
             )
         elif task_type == "id_mapping":
             run_id_mapping(
                 task_id=task_id,
                 session_id=session_id,
                 sheet_name=payload_data["sheet_name"],
-                col_origin=payload_data["col_origin"]
+                col_origin=payload_data["col_origin"],
+                user_id=user_id,
             )
         elif task_type == "compare":
             run_compare(
@@ -186,7 +189,8 @@ def run_async_task_by_id(task_id: str):
                 session_id=session_id,
                 sheet_a=payload_data["sheet_a"],
                 sheet_b=payload_data["sheet_b"],
-                col_key=payload_data["col_key"]
+                col_key=payload_data["col_key"],
+                user_id=user_id,
             )
         elif task_type == "crossval":
             run_cross_validate(
@@ -199,7 +203,8 @@ def run_async_task_by_id(task_id: str):
                 score_col_b=payload_data["score_col_b"],
                 margin_percentage=payload_data["margin_percentage"],
                 higher_is_better=payload_data["higher_is_better"],
-                classification_threshold=payload_data.get("classification_threshold", 0.95)
+                classification_threshold=payload_data.get("classification_threshold", 0.95),
+                user_id=user_id,
             )
         else:
             raise ValueError(f"Task type desconhecido: {task_type}")
@@ -209,7 +214,26 @@ def run_async_task_by_id(task_id: str):
         with SyncSessionLocal() as db:
             task = db.get(AsyncTask, task_id)
             if task:
-                task.status = "error"
-                task.error = str(e)
-                task.finished_at = datetime.now(timezone.utc)
-                db.commit()
+                if task.attempts < task.max_attempts:
+                    logger.warning(f"AsyncTask {task_id} falhou na tentativa {task.attempts}/{task.max_attempts}. Resetando para pending para nova tentativa.")
+                    task.status = "pending"
+                    task.started_at = None
+                    task.heartbeat_at = None
+                    db.commit()
+                else:
+                    logger.error(f"AsyncTask {task_id} atingiu limite de tentativas ({task.attempts}/{task.max_attempts}). Marcando como error definitivo.")
+                    task.status = "error"
+                    task.error = str(e)
+                    task.finished_at = datetime.now(timezone.utc)
+                    db.commit()
+
+                    from app.services.esm_service import _registrar_metricas_finais, despachar_notificacao_task
+                    _registrar_metricas_finais(task_id, status="error", error=str(e))
+                    if payload_data.get("notify_email") and payload_data.get("user_email"):
+                        despachar_notificacao_task(
+                            task_id=task.id,
+                            tipo="error",
+                            sheet_name=payload_data.get("sheet_name", "analysis"),
+                            destinatario=payload_data["user_email"],
+                            job_id=payload_data.get("job_id")
+                        )

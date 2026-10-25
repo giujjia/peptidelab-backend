@@ -73,10 +73,11 @@ def run_id_mapping(
     task_id: str,
     session_id: str,
     sheet_name: str,
-    col_origin: str
+    col_origin: str,
+    user_id: Optional[str] = None,
 ):
     """Busca os IDs UniProt correspondentes no SQLite local"""
-    session = obter_sessao(session_id)
+    session = obter_sessao(session_id, user_id=user_id)
     if not session:
         _atualizar(task_id, status="error", error="Sessao expirada ou nao encontrada")
         return
@@ -108,19 +109,18 @@ def run_id_mapping(
             
             # Busca exata (target_id = origin_id)
             cursor.execute("SELECT uniprot_id FROM id_mapping WHERE target_id = ?", (origin_id,))
-            result = cursor.fetchone()
-            
+            result = [r[0] for r in cursor.fetchall()]
+
             # Tentar base id sem versão (e.g. NP_123456.1 -> NP_123456) caso não ache com a versão
             if not result and "." in origin_id:
                 base_id = origin_id.split(".")[0]
                 cursor.execute("SELECT uniprot_id FROM id_mapping WHERE target_id = ?", (base_id,))
-                result = cursor.fetchone()
-                
-            if result:
-                uniprot_ids.append(result[0])
-            else:
-                uniprot_ids.append("Not Found")
-                
+                result = [r[0] for r in cursor.fetchall()]
+
+            # Todos os UniProt distintos do accession, na ordem de aparicao
+            distintos = list(dict.fromkeys(u for u in result if u))
+            uniprot_ids.append("|".join(distintos) if distintos else "Not Found")
+
             # Atualiza o progresso a cada 1000 linhas
             if i % 1000 == 0:
                 _atualizar(task_id, progress=len(uniprot_ids))
