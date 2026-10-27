@@ -6,6 +6,7 @@ import signal
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from sqlalchemy import update
 
 # Garante importação correta do diretório app
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
@@ -36,30 +37,94 @@ logger = logging.getLogger("peptidelab-worker")
 shutdown_requested = threading.Event()
 
 class HeartbeatUpdater:
-    def __init__(self, model_class, entity_id, interval=15):
+    """Renova o heartbeat apenas enquanto a tentativa ainda for dona do registro"""
+
+    def __init__(self, model_class, entity_id, attempt, active_status, interval=15):
         self.model_class = model_class
         self.entity_id = entity_id
+        self.attempt = attempt
+        self.active_status = active_status
         self.interval = interval
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
-        
+
     def start(self):
         self.thread.start()
-        
+
     def stop(self):
         self.stop_event.set()
-        self.thread.join(timeout=2)
-        
+        if self.thread.is_alive():
+            self.thread.join(timeout=2)
+
+    def beat(self) -> bool:
+        """Atualiza o heartbeat; False quando a tentativa perdeu a posse"""
+        model = self.model_class
+        with SyncSessionLocal() as db:
+            res = db.execute(
+                update(model)
+                .where(model.id == self.entity_id, model.attempts == self.attempt, model.status == self.active_status)
+                .values(heartbeat_at=datetime.now(timezone.utc))
+            )
+            db.commit()
+            return res.rowcount == 1
+
     def _run(self):
         while not self.stop_event.wait(self.interval):
             try:
-                with SyncSessionLocal() as db:
-                    entity = db.get(self.model_class, self.entity_id)
-                    if entity:
-                        entity.heartbeat_at = datetime.now(timezone.utc)
-                        db.commit()
+                if not self.beat():
+                    logger.warning(f"Heartbeat encerrado: {self.entity_id} tentativa {self.attempt} perdeu a posse")
+                    return
             except Exception as e:
                 logger.debug(f"Heartbeat error for {self.entity_id}: {e}")
+
+
+# Classes de trabalho disputadas pelas vagas do worker
+CLASSES = {
+    "job": (Job, JobStatus.PENDING, JobStatus.PROCESSING),
+    "task": (AsyncTask, "pending", "running"),
+}
+
+
+def claim_next(db, classe: str):
+    """Reivindica o pendente mais antigo da classe; devolve (id, tentativa, tipo) ou None"""
+    model, pendente, ativo = CLASSES[classe]
+    query = db.query(model).filter(model.status == pendente).order_by(model.created_at.asc())
+    if db.bind.dialect.name != "sqlite":
+        query = query.with_for_update(skip_locked=True)
+    item = query.limit(1).first()
+    if not item:
+        return None
+    tentativa = item.attempts + 1
+    agora = datetime.now(timezone.utc)
+    # Update condicional garante um unico dono mesmo sem trava de linha
+    res = db.execute(
+        update(model)
+        .where(model.id == item.id, model.status == pendente, model.attempts == item.attempts)
+        .values(status=ativo, started_at=agora, heartbeat_at=agora, attempts=tentativa)
+    )
+    db.commit()
+    if res.rowcount != 1:
+        return None
+    tipo = "job" if classe == "job" else item.task_type
+    return item.id, tentativa, tipo
+
+
+def release_claim(classe: str, entity_id, attempt) -> None:
+    """Devolve para a fila uma reivindicacao que nunca chegou ao pool"""
+    model, pendente, ativo = CLASSES[classe]
+    with SyncSessionLocal() as db:
+        db.execute(
+            update(model)
+            .where(model.id == entity_id, model.attempts == attempt, model.status == ativo)
+            .values(status=pendente, started_at=None, heartbeat_at=None, attempts=attempt - 1)
+        )
+        db.commit()
+
+
+def claim_order(preferida: str) -> list:
+    """Classe preferida primeiro; a outra so quando a preferida estiver vazia"""
+    return [preferida, "task" if preferida == "job" else "job"]
+
 
 def run_maintenance_loop():
     """Loop de manutenção executando rotinas agendadas de saúde e limpeza de disco"""
@@ -128,6 +193,7 @@ def run_worker():
     
     executor = ThreadPoolExecutor(max_workers=concurrency)
     active_tasks = {}  # future -> (type, id, heartbeat_updater)
+    preferida = "job"
     
     # Inicia thread de manutenção
     maintenance_thread = threading.Thread(target=run_maintenance_loop, daemon=True)
@@ -157,61 +223,42 @@ def run_worker():
             time.sleep(0.5)
             continue
             
-        # Busca e tenta travar um Job PENDING
+        # Alterna a preferencia entre Jobs e AsyncTasks para nenhuma fila esperar indefinidamente
         task_locked = False
         try:
             with SyncSessionLocal() as db:
-                is_sqlite = db.bind.dialect.name == "sqlite"
-                
-                # 1. Tentar obter Job pendente
-                if is_sqlite:
-                    job = db.query(Job).filter(Job.status == JobStatus.PENDING).order_by(Job.created_at.asc()).first()
-                else:
-                    job = db.query(Job).filter(Job.status == JobStatus.PENDING).order_by(Job.created_at.asc()).with_for_update(skip_locked=True).limit(1).first()
-                    
-                if job:
-                    logger.info(f"Bloqueando Job {job.id} para processamento")
-                    job.status = JobStatus.PROCESSING
-                    job.started_at = datetime.now(timezone.utc)
-                    job.heartbeat_at = datetime.now(timezone.utc)
-                    job.attempts += 1
-                    db.commit()
-                    
-                    # Inicia updater de heartbeat
-                    updater = HeartbeatUpdater(Job, job.id)
-                    updater.start()
-                    
-                    # Submete ao thread pool
-                    future = executor.submit(run_job_by_id, str(job.id))
-                    active_tasks[future] = ("job", job.id, updater)
-                    task_locked = True
-                    
-                # 2. Se não achou Job, tenta obter AsyncTask
-                if not task_locked:
-                    if is_sqlite:
-                        task = db.query(AsyncTask).filter(AsyncTask.status == "pending").order_by(AsyncTask.created_at.asc()).first()
-                    else:
-                        task = db.query(AsyncTask).filter(AsyncTask.status == "pending").order_by(AsyncTask.created_at.asc()).with_for_update(skip_locked=True).limit(1).first()
-                        
-                    if task:
-                        logger.info(f"Bloqueando AsyncTask {task.id} (tipo: {task.task_type}) para processamento")
-                        task.status = "running"
-                        task.started_at = datetime.now(timezone.utc)
-                        task.heartbeat_at = datetime.now(timezone.utc)
-                        task.attempts += 1
-                        db.commit()
-                        
-                        updater = HeartbeatUpdater(AsyncTask, task.id)
-                        updater.start()
-                        
-                        future = executor.submit(run_async_task_by_id, str(task.id))
-                        active_tasks[future] = (task.task_type, task.id, updater)
-                        task_locked = True
+                for classe in claim_order(preferida):
+                    reivindicado = claim_next(db, classe)
+                    if reivindicado:
+                        break
         except Exception as db_err:
             logger.warning(f"Aguardando banco de dados/tabelas ficarem disponíveis: {db_err}")
             time.sleep(2.0)
             continue
-                        
+
+        if reivindicado:
+            entity_id, attempt, tipo = reivindicado
+            model, _, ativo = CLASSES[classe]
+            logger.info(f"Bloqueando {tipo} {entity_id} tentativa {attempt} para processamento")
+            runner = run_job_by_id if classe == "job" else run_async_task_by_id
+            updater = HeartbeatUpdater(model, entity_id, attempt, ativo)
+            try:
+                updater.start()
+                future = executor.submit(runner, str(entity_id), attempt)
+            except Exception as submit_err:
+                # Sem Future nao ha quem execute nem quem pare o heartbeat
+                logger.error(f"Falha ao submeter {tipo} {entity_id}: {submit_err}")
+                updater.stop()
+                try:
+                    release_claim(classe, entity_id, attempt)
+                except Exception as rel_err:
+                    logger.error(f"Falha ao devolver {tipo} {entity_id} para a fila: {rel_err}")
+                time.sleep(1.0)
+                continue
+            active_tasks[future] = (tipo, entity_id, updater)
+            preferida = "task" if classe == "job" else "job"
+            task_locked = True
+
         if not task_locked:
             time.sleep(1.0)
             

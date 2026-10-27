@@ -2,6 +2,7 @@ import os
 import json
 import logging
 from datetime import datetime, timezone
+from sqlalchemy import and_, update
 from app.core.sync_database import SyncSessionLocal
 from app.models.job import Job, JobStatus
 from app.models.async_task import AsyncTask
@@ -13,6 +14,8 @@ from app.processors.stoploss import process_stoploss
 from app.services.esm_service import run_esm_analysis
 from app.services.id_mapping_service import run_id_mapping
 from app.services.compare_service import run_compare, run_cross_validate
+from app.services.session_store import SheetVersionConflict
+from app.services.task_attempt import TentativaObsoleta, definir_tentativa, limpar_tentativa
 
 logger = logging.getLogger(__name__)
 
@@ -24,8 +27,11 @@ REF_NP = os.path.join(STORAGE_DIR, "data", "refseqHumanFullNP.fasta")
 REF_NM = os.path.join(STORAGE_DIR, "data", "refseqHumanFullNM.fasta")
 NM_CDS = os.path.join(STORAGE_DIR, "data", "nm_cds_positions.tsv")
 
-def run_job_by_id(job_id):
-    """Executa um Job de processamento bioinformatico de mutacoes"""
+def run_job_by_id(job_id, attempt=None):
+    """Executa um Job de processamento bioinformatico de mutacoes
+
+    Com attempt o resultado so e gravado se essa tentativa ainda for a dona do Job
+    """
     import uuid
     if isinstance(job_id, str):
         try:
@@ -119,25 +125,42 @@ def run_job_by_id(job_id):
                 logger.warning(f"Erro ao remover arquivo temporario {temp_input_file}: {clean_err}")
 
     # 2. Persiste os resultados abrindo uma nova conexao curta
+    valores = {"status": status, "finished_at": datetime.now(timezone.utc)}
+    if status == JobStatus.COMPLETED:
+        valores.update(
+            output_fasta_path=out_fasta,
+            output_dbpepmutref_path=out_tsv,
+            output_dbf_path=out_dbf,
+            output_inframe_path=out_inframe,
+            output_ext_path=out_ext,
+        )
+    else:
+        valores["error_message"] = error_message
+    stmt = update(Job).where(Job.id == job_id)
+    if attempt is not None:
+        # Tentativa liberada pelo reaper nao sobrescreve a tentativa atual
+        stmt = stmt.where(Job.attempts == attempt, Job.status == JobStatus.PROCESSING)
     with SyncSessionLocal() as db:
-        job = db.get(Job, job_id)
-        if job:
-            job.status = status
-            job.finished_at = datetime.now(timezone.utc)
-            if status == JobStatus.COMPLETED:
-                job.output_fasta_path = out_fasta
-                job.output_dbpepmutref_path = out_tsv
-                job.output_dbf_path = out_dbf
-                job.output_inframe_path = out_inframe
-                job.output_ext_path = out_ext
-            else:
-                job.error_message = error_message
-            db.add(job)
-            db.commit()
-            logger.info(f"Job {job_id} salvo com status {status}")
+        res = db.execute(stmt.values(**valores))
+        db.commit()
+    if res.rowcount == 1:
+        logger.info(f"Job {job_id} salvo com status {status}")
+    else:
+        logger.warning(f"Job {job_id}: resultado da tentativa {attempt} descartado, posse perdida")
 
-def run_async_task_by_id(task_id: str):
+def run_async_task_by_id(task_id: str, attempt=None):
     """Executa tarefas acessórias de análise (ESM, ID Mapping, Compare)"""
+    if attempt is None:
+        _executar_async_task(task_id, None)
+        return
+    definir_tentativa(task_id, attempt)
+    try:
+        _executar_async_task(task_id, attempt)
+    finally:
+        limpar_tentativa()
+
+
+def _executar_async_task(task_id: str, attempt):
     logger.info(f"Runner iniciando AsyncTask: {task_id}")
     payload_data = {}
     
@@ -209,31 +232,42 @@ def run_async_task_by_id(task_id: str):
         else:
             raise ValueError(f"Task type desconhecido: {task_type}")
             
+    except TentativaObsoleta as e:
+        logger.warning(f"AsyncTask {task_id}: {e}")
     except Exception as e:
         logger.error(f"Erro ao executar AsyncTask {task_id}: {e}", exc_info=True)
         with SyncSessionLocal() as db:
             task = db.get(AsyncTask, task_id)
-            if task:
-                if task.attempts < task.max_attempts:
-                    logger.warning(f"AsyncTask {task_id} falhou na tentativa {task.attempts}/{task.max_attempts}. Resetando para pending para nova tentativa.")
-                    task.status = "pending"
-                    task.started_at = None
-                    task.heartbeat_at = None
-                    db.commit()
-                else:
-                    logger.error(f"AsyncTask {task_id} atingiu limite de tentativas ({task.attempts}/{task.max_attempts}). Marcando como error definitivo.")
-                    task.status = "error"
-                    task.error = str(e)
-                    task.finished_at = datetime.now(timezone.utc)
-                    db.commit()
+            if not task:
+                return
+            dona = AsyncTask.id == task_id
+            if attempt is not None:
+                dona = and_(dona, AsyncTask.attempts == attempt, AsyncTask.status == "running")
+            # Conflito de aba nao melhora com nova tentativa
+            repetir = task.attempts < task.max_attempts and not isinstance(e, SheetVersionConflict)
+            if repetir:
+                logger.warning(f"AsyncTask {task_id} falhou na tentativa {task.attempts}/{task.max_attempts}. Resetando para pending para nova tentativa.")
+                db.execute(update(AsyncTask).where(dona).values(status="pending", started_at=None, heartbeat_at=None))
+                db.commit()
+                return
+            logger.error(f"AsyncTask {task_id} encerrada como error definitivo ({task.attempts}/{task.max_attempts}).")
+            res = db.execute(update(AsyncTask).where(dona).values(
+                status="error", error=str(e), finished_at=datetime.now(timezone.utc)
+            ))
+            db.commit()
+            if res.rowcount != 1:
+                logger.warning(f"AsyncTask {task_id}: erro da tentativa {attempt} descartado, posse perdida")
+                return
 
-                    from app.services.esm_service import _registrar_metricas_finais, despachar_notificacao_task
-                    _registrar_metricas_finais(task_id, status="error", error=str(e))
-                    if payload_data.get("notify_email") and payload_data.get("user_email"):
-                        despachar_notificacao_task(
-                            task_id=task.id,
-                            tipo="error",
-                            sheet_name=payload_data.get("sheet_name", "analysis"),
-                            destinatario=payload_data["user_email"],
-                            job_id=payload_data.get("job_id")
-                        )
+        from app.services.esm_service import _registrar_metricas_finais, despachar_notificacao_task
+        # Status ja e error, entao a metrica final e gravada sem exigir posse de running
+        limpar_tentativa()
+        _registrar_metricas_finais(task_id, status="error", error=str(e))
+        if payload_data.get("notify_email") and payload_data.get("user_email"):
+            despachar_notificacao_task(
+                task_id=task_id,
+                tipo="error",
+                sheet_name=payload_data.get("sheet_name", "analysis"),
+                destinatario=payload_data["user_email"],
+                job_id=payload_data.get("job_id")
+            )

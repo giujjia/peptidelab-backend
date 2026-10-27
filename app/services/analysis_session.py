@@ -26,18 +26,26 @@ class DiskSheetsCache(collections.abc.MutableMapping):
     def __init__(self, db_path: str):
         from app.services.session_store import SessionStore
         self.store = SessionStore(db_path)
+        # Versao de cada aba lida por este objeto, usada para detectar escrita concorrente
+        self._versoes_lidas: Dict[str, int] = {}
 
     def __getitem__(self, key: str):
-        df = self.store.ler_aba(key)
+        df, versao = self.store.ler_aba_versionada(key)
         if df is None:
             raise KeyError(key)
+        self._versoes_lidas[key.lower()] = versao
         return df
 
     def __setitem__(self, key: str, value: pd.DataFrame):
-        self.store.escrever_aba(key, value)
+        from app.services.task_attempt import verificar_posse
+        verificar_posse()
+        # Aba lida antes so e gravada se ninguem a alterou nesse intervalo
+        versao = self.store.escrever_aba(key, value, versao_esperada=self._versoes_lidas.get(key.lower()))
+        self._versoes_lidas[key.lower()] = versao
 
     def __delitem__(self, key: str):
         self.store.deletar_aba(key)
+        self._versoes_lidas.pop(key.lower(), None)
 
     def __iter__(self):
         return iter(self.store.listar_abas())

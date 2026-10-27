@@ -2,7 +2,7 @@ import os
 import shutil
 import logging
 from datetime import datetime, timedelta, timezone
-from sqlalchemy import select, delete
+from sqlalchemy import select, delete, update, or_
 from app.core.sync_database import SyncSessionLocal
 from app.models.job import Job, JobStatus
 from app.models.user import User
@@ -18,63 +18,61 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 STORAGE_PATH = os.environ.get("TEST_STORAGE_PATH", os.path.join(PROJECT_ROOT, "storage"))
 
+def _liberar_parados(db, model, ativo, pendente, falho, campo_erro, limite):
+    """Libera ou falha registros parados; devolve os que viraram falha nesta chamada"""
+    parados = db.execute(select(model).where(
+        model.status == ativo,
+        or_(model.heartbeat_at < limite, model.heartbeat_at.is_(None))
+    )).scalars().all()
+    falhos = []
+    for item in parados:
+        # So age se ninguem renovou o heartbeat nem trocou de tentativa desde a leitura
+        cond = [model.id == item.id, model.status == ativo, model.attempts == item.attempts]
+        cond.append(model.heartbeat_at.is_(None) if item.heartbeat_at is None else model.heartbeat_at == item.heartbeat_at)
+        if item.attempts < item.max_attempts:
+            valores = {"status": pendente, "started_at": None, "heartbeat_at": None}
+        else:
+            valores = {"status": falho, campo_erro: "Heartbeat expirado / Excesso de tentativas do worker",
+                       "finished_at": datetime.now(timezone.utc)}
+        res = db.execute(update(model).where(*cond).values(**valores))
+        if res.rowcount != 1:
+            continue
+        if valores["status"] == pendente:
+            logger.warning(f"Reaper: resetando {model.__name__} {item.id} para {pendente} (tentativa {item.attempts}/{item.max_attempts})")
+        else:
+            logger.error(f"Reaper: falhando {model.__name__} {item.id} por excesso de tentativas ({item.attempts}/{item.max_attempts})")
+            falhos.append((item.id, getattr(item, "payload", None)))
+    db.commit()
+    return falhos
+
+
 def reap_stuck_tasks():
     """Identifica e destrava ou falha tarefas que pararam de atualizar heartbeat"""
     limite_heartbeat = datetime.now(timezone.utc) - timedelta(minutes=2)
-    
+
     with SyncSessionLocal() as db:
-        # 1. Reaper de Jobs
-        stmt_jobs = select(Job).where(
-            Job.status == JobStatus.PROCESSING,
-            Job.heartbeat_at < limite_heartbeat
-        )
-        jobs_stuck = db.execute(stmt_jobs).scalars().all()
-        for job in jobs_stuck:
-            if job.attempts < job.max_attempts:
-                logger.warning(f"Reaper: resetando Job {job.id} para PENDING (tentativa {job.attempts}/{job.max_attempts})")
-                job.status = JobStatus.PENDING
-                job.started_at = None
-                job.heartbeat_at = None
-            else:
-                logger.error(f"Reaper: falhando Job {job.id} por excesso de tentativas ({job.attempts}/{job.max_attempts})")
-                job.status = JobStatus.FAILED
-                job.error_message = "Heartbeat expirado / Excesso de tentativas do worker"
-                job.finished_at = datetime.now(timezone.utc)
-        
-        # 2. Reaper de AsyncTasks
-        stmt_tasks = select(AsyncTask).where(
-            AsyncTask.status == "running",
-            AsyncTask.heartbeat_at < limite_heartbeat
-        )
-        tasks_stuck = db.execute(stmt_tasks).scalars().all()
-        for task in tasks_stuck:
-            if task.attempts < task.max_attempts:
-                logger.warning(f"Reaper: resetando AsyncTask {task.id} para pending (tentativa {task.attempts}/{task.max_attempts})")
-                task.status = "pending"
-                task.started_at = None
-                task.heartbeat_at = None
-            else:
-                logger.error(f"Reaper: falhando AsyncTask {task.id} por excesso de tentativas ({task.attempts}/{task.max_attempts})")
-                task.status = "error"
-                task.error = "Heartbeat expirado / Excesso de tentativas do worker"
-                task.finished_at = datetime.now(timezone.utc)
-                if task.payload:
-                    try:
-                        import json
-                        p_data = json.loads(task.payload)
-                        if p_data.get("notify_email") and p_data.get("user_email"):
-                            from app.services.esm_service import despachar_notificacao_task
-                            despachar_notificacao_task(
-                                task_id=task.id,
-                                tipo="error",
-                                sheet_name=p_data.get("sheet_name", "analysis"),
-                                destinatario=p_data["user_email"],
-                                job_id=p_data.get("job_id")
-                            )
-                    except Exception as notif_err:
-                        logger.error(f"Reaper: erro ao notificar falha da task {task.id}: {notif_err}")
-                
-        db.commit()
+        _liberar_parados(db, Job, JobStatus.PROCESSING, JobStatus.PENDING, JobStatus.FAILED,
+                         "error_message", limite_heartbeat)
+        tasks_falhas = _liberar_parados(db, AsyncTask, "running", "pending", "error",
+                                        "error", limite_heartbeat)
+
+    for task_id, payload in tasks_falhas:
+        if not payload:
+            continue
+        try:
+            import json
+            p_data = json.loads(payload)
+            if p_data.get("notify_email") and p_data.get("user_email"):
+                from app.services.esm_service import despachar_notificacao_task
+                despachar_notificacao_task(
+                    task_id=task_id,
+                    tipo="error",
+                    sheet_name=p_data.get("sheet_name", "analysis"),
+                    destinatario=p_data["user_email"],
+                    job_id=p_data.get("job_id")
+                )
+        except Exception as notif_err:
+            logger.error(f"Reaper: erro ao notificar falha da task {task_id}: {notif_err}")
 
 def run_sessions_cleanup():
     """Remove arquivos SQLite de sessões locais expiradas (inatividade > 24h)"""

@@ -6,6 +6,7 @@ from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.sync_database import SyncSessionLocal
 from app.models.async_task import AsyncTask
+from app.services.task_attempt import e_dona
 from app.services.analysis_session import obter_sessao
 from app.processors.esm_predictor import get_predictor
 from app.services.email_service import (
@@ -71,6 +72,10 @@ def _atualizar(task_id: str, **kwargs):
     """Atualiza campos específicos da task salvando de volta no banco de dados (síncrono para worker)"""
     with SyncSessionLocal() as db:
         task = db.get(AsyncTask, task_id)
+        if task and not e_dona(task):
+            # Tentativa que perdeu a posse nao altera o estado da task
+            logger.warning(f"Task {task_id}: gravacao de tentativa obsoleta descartada {list(kwargs)}")
+            return
         if task:
             for key, val in kwargs.items():
                 if hasattr(task, key):
@@ -102,7 +107,7 @@ def _registrar_metricas_finais(
     try:
         with SyncSessionLocal() as db:
             task = db.get(AsyncTask, task_id)
-            if task:
+            if task and e_dona(task):
                 created_at = _norm(task.created_at)
                 started_at = _norm(task.started_at)
                 finished_at = now_utc

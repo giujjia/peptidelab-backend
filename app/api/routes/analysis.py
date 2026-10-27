@@ -16,6 +16,7 @@ from app.core.database import get_db
 from app.services.analysis_session import (
     criar_sessao, obter_sessao, remover_sessao, detectar_colunas
 )
+from app.services.session_store import SheetVersionConflict
 from app.services.gene_lookup import locci_to_gene_symbols, GeneReferenceUnavailable
 from app.services.compare_service import mapear_multiplas_origens
 from app.core.rate_limiter import rate_limiter
@@ -632,6 +633,8 @@ async def add_genes(
         # Sem referencia a anotacao existente e preservada
         logger.error(f"Referencia de genes indisponivel: {e}")
         raise HTTPException(status_code=503, detail="Gene reference database unavailable")
+    except SheetVersionConflict as e:
+        raise HTTPException(status_code=409, detail=f"{e}. Reload the sheet and try again")
     except Exception as e:
         logger.error(f"Erro ao adicionar genes: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
@@ -708,6 +711,8 @@ async def add_protein_id(
             "message": f"Protein IDs retrieved successfully from connected database",
             "data": data
         }
+    except SheetVersionConflict as e:
+        raise HTTPException(status_code=409, detail=f"{e}. Reload the sheet and try again")
     except Exception as e:
         logger.error(f"Erro ao adicionar protein ID: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
@@ -752,6 +757,8 @@ async def remove_contaminants(
             "removed_count": removed_count,
             "data": data
         }
+    except SheetVersionConflict as e:
+        raise HTTPException(status_code=409, detail=f"{e}. Reload the sheet and try again")
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -811,6 +818,8 @@ async def filter_numeric(
             "removed_count": removed_count,
             "data": data
         }
+    except SheetVersionConflict as e:
+        raise HTTPException(status_code=409, detail=f"{e}. Reload the sheet and try again")
     except Exception as e:
         logger.error(f"Erro ao aplicar filtro numerico: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
