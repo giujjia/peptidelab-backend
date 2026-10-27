@@ -85,7 +85,11 @@ def download_if_needed(filename: str) -> str:
             os.utime(local_path, (ts, ts))
         logging.info("Download concluído de %s.", filename)
     except Exception as exc:
+        # Arquivo parcial nao pode ser reaproveitado nem concatenado
         logging.error("Erro ao baixar %s: %s", filename, exc)
+        if os.path.exists(local_path):
+            os.remove(local_path)
+        raise RuntimeError(f"Download falhou: {filename}") from exc
     return local_path
 
 def concatenate_proteins(file_paths: List[str]) -> None:
@@ -117,6 +121,7 @@ def concatenate_proteins(file_paths: List[str]) -> None:
                 logging.error(
                     "Erro ao concatenar arquivo %s: %s", os.path.basename(gz_path), exc
                 )
+                raise RuntimeError(f"Concatenacao falhou: {os.path.basename(gz_path)}") from exc
     logging.info(
         "Concatenação concluída. %d arquivos processados, %d sequências escritas.",
         count_files,
@@ -130,7 +135,7 @@ def main() -> None:
         protein_files = fetch_protein_files()
     except Exception as exc:
         logging.error("Falha ao obter lista de arquivos: %s", exc)
-        return
+        raise
     # Download de cada arquivo
     local_files = []
     try:

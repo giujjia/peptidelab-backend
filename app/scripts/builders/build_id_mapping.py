@@ -121,6 +121,7 @@ def build_mapping() -> None:
     except Exception as e:
         logging.error("Erro critico durante o stream: %s", str(e))
         conn.rollback()
+        raise
     finally:
         conn.close()
 

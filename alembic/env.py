@@ -16,13 +16,8 @@ if config.config_file_name is not None:
 
 from app.core.database import Base
 from app.core.config import settings
-import app.models.user
-import app.models.job
-import app.models.session
-import app.models.email_verification
-import app.models.password_reset
-import app.models.email_rate_limit
-import app.models.async_task
+# Registra todos os modelos, inclusive os acrescentados depois da revisao inicial
+import app.models  # noqa: F401
 
 target_metadata = Base.metadata
 

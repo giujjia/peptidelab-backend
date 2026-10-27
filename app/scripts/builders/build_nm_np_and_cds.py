@@ -99,6 +99,9 @@ def download_file(filename: str) -> None:
         logging.info("Download de %s concluido", filename)
     except Exception as exc:
         logging.error("Falha ao baixar %s: %s", filename, exc)
+        if os.path.exists(local_path):
+            os.remove(local_path)
+        raise RuntimeError(f"Download falhou: {filename}") from exc
 
 def parse_gbff(file_path: str) -> List[Tuple[str, str, int, int, str]]:
     results: List[Tuple[str, str, int, int, str]] = []
@@ -176,7 +179,9 @@ def parse_gbff(file_path: str) -> List[Tuple[str, str, int, int, str]]:
             missing_np,
         )
     except Exception as exc:
+        # Erro de arquivo inteiro, diferente de um registro isolado mal formado
         logging.error("Erro ao processar %s: %s", file_name, exc)
+        raise RuntimeError(f"Leitura falhou: {file_name}") from exc
 
     return results
 
@@ -191,6 +196,7 @@ def escrever_nm_cds(all_results: List[Tuple[str, str, int, int, str]]) -> None:
         logging.info("Foram gravadas %d linhas em %s", len(all_results), RESULT_FILE)
     except Exception as exc:
         logging.error("Erro ao escrever arquivo de resultados: %s", exc)
+        raise
 
 def escrever_nm_np(all_results: List[Tuple[str, str, int, int, str]]) -> None:
     logging.info("Gerando arquivo de relacao NM NP em %s", NM_NP_FILE)
@@ -224,6 +230,7 @@ def escrever_nm_np(all_results: List[Tuple[str, str, int, int, str]]) -> None:
         logging.info("Foram gravadas %d linhas em %s", len(pares_nm_np), NM_NP_FILE)
     except Exception as exc:
         logging.error("Erro ao escrever arquivo nm_np: %s", exc)
+        raise
 
 def main() -> None:
     setup_logging()
@@ -233,7 +240,7 @@ def main() -> None:
         files_to_download = fetch_directory_listing()
     except Exception as exc:
         logging.error("Falha ao obter lista de arquivos: %s", exc)
-        return
+        raise
 
     try:
         for fname in files_to_download:

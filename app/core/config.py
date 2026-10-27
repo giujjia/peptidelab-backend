@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     FRONTEND_URL: str = "http://localhost:5173"
     ENABLE_DOCS: bool = True
     ENVIRONMENT: str = "development"
+    # Aplica alembic upgrade head no startup, depois do create_all
+    RUN_MIGRATIONS_ON_STARTUP: bool = True
 
     USER_STORAGE_QUOTA: int = 200 * 1024 * 1024
     REQUIRE_EMAIL_VERIFICATION: bool = False

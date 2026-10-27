@@ -99,7 +99,11 @@ def baixar_se_necessario(nome_arquivo: str) -> str:
         logging.info("Download concluído de %s", nome_arquivo)
 
     except Exception as erro:
+        # Arquivo parcial nao pode ser reaproveitado nem concatenado
         logging.error("Erro ao baixar %s: %s", nome_arquivo, erro)
+        if os.path.exists(caminho_local):
+            os.remove(caminho_local)
+        raise RuntimeError(f"Download falhou: {nome_arquivo}") from erro
 
     return caminho_local
 
@@ -140,6 +144,7 @@ def concatenar_fastas(caminhos_arquivos: List[str]) -> None:
                     os.path.basename(caminho),
                     erro,
                 )
+                raise RuntimeError(f"Concatenacao falhou: {os.path.basename(caminho)}") from erro
 
     logging.info(
         "Concatenação concluída. %d arquivo(s), %d sequência(s) FASTA",
@@ -155,7 +160,7 @@ def main() -> None:
         arquivos_rna = listar_arquivos_rna()
     except Exception as erro:
         logging.error("Falha ao obter lista de arquivos: %s", erro)
-        return
+        raise
 
     caminhos_locais = []
     try:
