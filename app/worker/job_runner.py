@@ -15,6 +15,7 @@ from app.services.esm_service import run_esm_analysis
 from app.services.id_mapping_service import run_id_mapping
 from app.services.compare_service import run_compare, run_cross_validate
 from app.services.session_store import SheetVersionConflict
+from app.services.analysis_session import reter_sessao
 from app.services.task_attempt import TentativaObsoleta, definir_tentativa, limpar_tentativa
 
 logger = logging.getLogger(__name__)
@@ -183,6 +184,8 @@ def _executar_async_task(task_id: str, attempt):
                 db.commit()
                 return
 
+    # Sessao fica retida durante a execucao e por 24 h depois do fim
+    _reter(session_id)
     try:
         if task_type == "esm":
             run_esm_analysis(
@@ -271,3 +274,12 @@ def _executar_async_task(task_id: str, attempt):
                 destinatario=payload_data["user_email"],
                 job_id=payload_data.get("job_id")
             )
+    finally:
+        _reter(session_id)
+
+
+def _reter(session_id: str) -> None:
+    try:
+        reter_sessao(session_id)
+    except Exception as e:
+        logger.warning(f"Nao foi possivel estender a retencao da sessao {session_id}: {e}")

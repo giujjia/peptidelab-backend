@@ -21,11 +21,13 @@ BASE_STORAGE = os.environ.get("TEST_STORAGE_PATH", "/app/storage")
 SESSIONS_DIR = os.path.join(BASE_STORAGE, "sessions")
 
 SESSION_TTL = 1800
+# Retencao da sessao depois que a ultima tarefa termina
+TASK_RETENTION = 24 * 3600
 
 class DiskSheetsCache(collections.abc.MutableMapping):
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, criar: bool = True):
         from app.services.session_store import SessionStore
-        self.store = SessionStore(db_path)
+        self.store = SessionStore(db_path, criar)
         # Versao de cada aba lida por este objeto, usada para detectar escrita concorrente
         self._versoes_lidas: Dict[str, int] = {}
 
@@ -59,12 +61,12 @@ class DiskSheetsCache(collections.abc.MutableMapping):
 class AnalysisSession:
     """Sessao em disco para dados de uma analise"""
 
-    def __init__(self, session_id: str, db_path: str):
+    def __init__(self, session_id: str, db_path: str, criar: bool = False):
         from app.services.session_store import SessionStore
         self.session_id = session_id
         self.db_path = db_path
-        self.store = SessionStore(db_path)
-        self.sheets = DiskSheetsCache(db_path)
+        self.store = SessionStore(db_path, criar)
+        self.sheets = DiskSheetsCache(db_path, criar)
 
     def _read_metadata(self, key: str, default: Any = None) -> Any:
         return self.store.ler_metadata(key, default)
@@ -119,6 +121,14 @@ class AnalysisSession:
     @last_accessed_at.setter
     def last_accessed_at(self, val: float):
         self._write_metadata("last_accessed_at", val)
+
+    @property
+    def retain_until(self) -> float:
+        return self._read_metadata("retain_until", 0.0)
+
+    @retain_until.setter
+    def retain_until(self, val: float):
+        self._write_metadata("retain_until", val)
 
     @property
     def dbpepmutref(self) -> Optional[pd.DataFrame]:
@@ -188,7 +198,7 @@ def criar_sessao(sheets: Dict[str, pd.DataFrame], user_id: Optional[str] = None)
     db_path = _caminho_sessao(session_id)
     if db_path is None:
         raise ValueError("Caminho de sessao invalido")
-    session = AnalysisSession(session_id, db_path)
+    session = AnalysisSession(session_id, db_path, criar=True)
     # Salva os dataframes e metadata iniciais
     for name, df in sheets.items():
         session.sheets[name] = df
@@ -197,6 +207,42 @@ def criar_sessao(sheets: Dict[str, pd.DataFrame], user_id: Optional[str] = None)
     session.last_accessed_at = time.time()
     return session
 
+def _expirada_por_tempo(session: "AnalysisSession", agora: float) -> bool:
+    return agora - session.last_accessed_at > SESSION_TTL and agora > session.retain_until
+
+
+def sessoes_com_tarefa_ativa(session_ids: Optional[List[str]] = None) -> set:
+    """IDs de sessao com AsyncTask pending ou running
+
+    Levanta excecao se o banco nao responder, para quem chama preservar a sessao
+    """
+    from app.core.sync_database import SyncSessionLocal
+    from app.models.async_task import AsyncTask
+    with SyncSessionLocal() as db:
+        query = db.query(AsyncTask.session_id).filter(AsyncTask.status.in_(("pending", "running")))
+        if session_ids is not None:
+            query = query.filter(AsyncTask.session_id.in_(session_ids))
+        return {row[0] for row in query.distinct()}
+
+
+def _tarefa_ativa(session_id: str) -> bool:
+    try:
+        return session_id in sessoes_com_tarefa_ativa([session_id])
+    except Exception as e:
+        # Sem confirmacao do banco a sessao e preservada
+        logger.warning(f"Nao foi possivel consultar tarefas da sessao {session_id}: {e}")
+        return True
+
+
+def reter_sessao(session_id: str, segundos: float = TASK_RETENTION) -> None:
+    """Estende a retencao de uma sessao existente sem recria-la"""
+    db_path = _caminho_sessao(session_id)
+    if db_path is None or not os.path.exists(db_path):
+        return
+    session = AnalysisSession(session_id, db_path)
+    session.retain_until = max(session.retain_until, time.time() + segundos)
+
+
 def obter_sessao(session_id: str, user_id: Optional[str] = None) -> Optional[AnalysisSession]:
     """Retorna sessao pelo ID e valida ownership se fornecido"""
     db_path = _caminho_sessao(session_id)
@@ -204,7 +250,7 @@ def obter_sessao(session_id: str, user_id: Optional[str] = None) -> Optional[Ana
         return None
 
     session = AnalysisSession(session_id, db_path)
-    if time.time() - session.last_accessed_at > SESSION_TTL:
+    if _expirada_por_tempo(session, time.time()) and not _tarefa_ativa(session_id):
         remover_sessao(session_id)
         return None
 
@@ -231,6 +277,13 @@ def limpar_sessoes_expiradas():
     if not os.path.exists(SESSIONS_DIR):
         return
 
+    try:
+        protegidas = sessoes_com_tarefa_ativa()
+    except Exception as e:
+        # Sem saber quais sessoes estao em uso nenhuma e removida neste ciclo
+        logger.warning(f"Limpeza de sessoes adiada, tarefas ativas indisponiveis: {e}")
+        return
+
     removidos = 0
     for filename in os.listdir(SESSIONS_DIR):
         if filename.endswith(".db"):
@@ -240,7 +293,7 @@ def limpar_sessoes_expiradas():
                 continue
             try:
                 session = AnalysisSession(session_id, db_path)
-                if agora - session.last_accessed_at > SESSION_TTL:
+                if session_id not in protegidas and _expirada_por_tempo(session, agora):
                     remover_sessao(session_id)
                     removidos += 1
             except sqlite3.OperationalError as e:

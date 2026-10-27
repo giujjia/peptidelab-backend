@@ -825,6 +825,33 @@ async def filter_numeric(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.get("/session/{session_id}")
+async def reopen_session(
+    session_id: str,
+    user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
+):
+    """Reabre uma sessao existente pelo historico de tarefas ou pelo link do email"""
+    uid_str = str(user_id) if user_id else None
+    session = obter_sessao(session_id, uid_str)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found or expired")
+
+    sheets_info = {}
+    for name in session.sheets.keys():
+        # Pagina de uma linha traz colunas e total sem carregar a aba inteira
+        pagina = session.store.obter_pagina_aba(name, page=1, page_size=1)
+        if "error" in pagina:
+            continue
+        sheets_info[name] = {"columns": pagina["all_columns"], "row_count": pagina["total_rows"]}
+
+    return {
+        "session_id": session.session_id,
+        "sheets": sheets_info,
+        "connected_job_id": session.connected_job_id,
+        "retain_until": session.retain_until or None,
+    }
+
+
 @router.delete("/session/{session_id}")
 async def delete_session(
     session_id: str,

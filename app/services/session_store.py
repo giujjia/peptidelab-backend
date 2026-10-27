@@ -10,13 +10,17 @@ class SheetVersionConflict(Exception):
 
 
 class SessionStore:
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, criar: bool = True):
         self.db_path = db_path
+        # Sem criar, sessao removida pelo GC nao e recriada vazia por uma escrita tardia
+        self.criar = criar
 
     def obter_conexao(self):
-        # garante existencia da pasta destino
-        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
-        return sqlite3.connect(self.db_path)
+        if self.criar:
+            # garante existencia da pasta destino
+            os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+            return sqlite3.connect(self.db_path)
+        return sqlite3.connect(f"file:{self.db_path}?mode=rw", uri=True)
 
     def ler_metadata(self, key: str, default: Any = None) -> Any:
         conexao = self.obter_conexao()
