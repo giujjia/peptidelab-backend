@@ -1,5 +1,5 @@
 """Cenarios concorrentes da vistoria: cancelamento entre leitura e gravacao (I16), tentativa antiga
-gravando sobre a nova (I26), metadata concorrente e gravacao de aba sem janela"""
+gravando sobre a nova (I26), metadata concorrente, gravacao de aba sem janela e exclusao explicita (I08)"""
 import json
 import os
 import sys
@@ -153,6 +153,31 @@ class TestGravacaoDeAba(unittest.TestCase):
         aberta.sheets["t"] = aberta.sheets["t"].assign(y=1)
         limpar_tentativa()
         self.assertEqual(list(analysis_session.obter_sessao(sessao.session_id).sheets["t"].columns), ["x", "y"])
+
+
+class TestExclusaoExplicitaDeSessao(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.patch = mock.patch.object(analysis_session, "SESSIONS_DIR", str(Path(self.tmp.name) / "sessions"))
+        self.patch.start()
+        self.client = TestClient(app)
+
+    def tearDown(self):
+        self.patch.stop()
+        self.tmp.cleanup()
+
+    def test_sessao_com_tarefa_ativa_nao_e_excluida(self):
+        sessao = analysis_session.criar_sessao({"t": pd.DataFrame({"x": [1]})})
+        with SyncSessionLocal() as db:
+            db.add(AsyncTask(id=str(uuid.uuid4()), task_type="esm", session_id=sessao.session_id, status="running"))
+            db.commit()
+        self.assertEqual(self.client.delete(f"/api/v1/analysis/session/{sessao.session_id}").status_code, 409)
+        self.assertIsNotNone(analysis_session.obter_sessao(sessao.session_id))
+
+    def test_sessao_sem_tarefa_ativa_e_excluida(self):
+        sessao = analysis_session.criar_sessao({"t": pd.DataFrame({"x": [1]})})
+        self.assertEqual(self.client.delete(f"/api/v1/analysis/session/{sessao.session_id}").status_code, 200)
+        self.assertIsNone(analysis_session.obter_sessao(sessao.session_id))
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ from sqlalchemy import update as sa_update
 from app.auth.security import get_current_user_id, get_optional_user_id
 from app.core.database import get_db
 from app.services.analysis_session import (
-    criar_sessao, obter_sessao, remover_sessao, detectar_colunas
+    criar_sessao, obter_sessao, remover_sessao, detectar_colunas, sessoes_com_tarefa_ativa
 )
 from app.services.session_store import SheetVersionConflict
 from app.services.gene_lookup import locci_to_gene_symbols, GeneReferenceUnavailable
@@ -905,11 +905,13 @@ async def delete_session(
     session_id: str,
     user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
 ):
-    """Remove sessao manualmente"""
+    """Remove sessao por acao explicita do usuario; tarefa ativa impede a exclusao"""
     uid_str = str(user_id) if user_id else None
     session = obter_sessao(session_id, uid_str)
     if not session:
         raise HTTPException(status_code=404, detail="Sessao nao encontrada")
+    if session_id in sessoes_com_tarefa_ativa([session_id]):
+        raise HTTPException(status_code=409, detail="This session has a running background task. Cancel it before deleting the session.")
     remover_sessao(session_id)
     return {"success": True}
 
