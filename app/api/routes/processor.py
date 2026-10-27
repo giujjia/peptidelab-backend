@@ -14,6 +14,7 @@ from app.processors.missense import process_missense
 from app.processors.indel import process_indel
 from app.processors.frameshift import process_frameshift
 from app.processors.stoploss import process_stoploss
+from app.processors import dispatch
 
 logger = logging.getLogger(__name__)
 
@@ -124,37 +125,15 @@ async def run_ephemeral_example(
     request_uuid = str(uuid.uuid4())
     base_storage = os.environ.get("TEST_STORAGE_PATH", os.path.join(PROJECT_ROOT, "storage"))
     temp_dir = os.path.join(base_storage, "guest", f"example_{request_uuid}")
-    os.makedirs(temp_dir, exist_ok=True)
-
     input_file = os.path.join(temp_dir, meta["file"])
-    shutil.copyfile(file_path, input_file)
-
     base_out = os.path.join(temp_dir, "output")
-    mtype = meta["type"]
 
+    # Preparacao do workspace faz parte do ciclo com limpeza garantida em caso de falha
     try:
-        if mtype == MutationType.missense:
-            out_fasta = f"{base_out}_output.fasta"
-            out_tsv = f"{base_out}_relation.tsv"
-            out_dbf = f"{base_out}_dbf.fasta"
-            await run_in_threadpool(process_missense, input_file, REF_NP, out_fasta, out_tsv, out_dbf)
-
-        elif mtype == MutationType.indel:
-            out_fasta = f"{base_out}_output.fasta"
-            out_tsv = f"{base_out}_relation.tsv"
-            out_dbf = f"{base_out}_dbf.fasta"
-            await run_in_threadpool(process_indel, input_file, REF_NP, out_fasta, out_tsv, out_dbf)
-
-        elif mtype == MutationType.frameshift:
-            out_fasta = f"{base_out}_frameshift.fasta"
-            out_inframe = f"{base_out}_inframe.fasta"
-            out_ext = f"{base_out}_ext.fasta"
-            await run_in_threadpool(process_frameshift, input_file, REF_NM, NM_CDS, out_fasta, out_inframe, out_ext)
-
-        elif mtype == MutationType.stoploss:
-            out_fasta = f"{base_out}_output.fasta"
-            out_tsv = f"{base_out}_relation.tsv"
-            await run_in_threadpool(process_stoploss, input_file, REF_NM, NM_CDS, out_fasta, out_tsv)
+        os.makedirs(temp_dir, exist_ok=True)
+        shutil.copyfile(file_path, input_file)
+        await run_in_threadpool(dispatch.executar, meta["type"], input_file, base_out,
+                                dispatch.processadores_de(globals()), REF_NP, REF_NM, NM_CDS)
 
         zip_path = os.path.join(temp_dir, f"peptidelab_example_{mutation_type}.zip")
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:

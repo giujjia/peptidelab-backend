@@ -25,6 +25,8 @@ from app.worker.maintenance import (
     run_purge_failed_jobs,
     cleanup_stale_guest_dirs,
     cleanup_orphan_uploads,
+    cleanup_orphan_outputs,
+    run_purge_expired_records,
     check_storage_health_and_alert
 )
 
@@ -176,7 +178,7 @@ def run_maintenance_loop():
                 logger.error(f"Maintenance: erro no expurgo de contas: {e}")
 
             try:
-                run_purge_old_jobs(days=60)
+                run_purge_old_jobs(days=settings.JOB_RETENTION_DAYS)
             except Exception as e:
                 logger.error(f"Maintenance: erro no expurgo de jobs antigos: {e}")
 
@@ -189,6 +191,16 @@ def run_maintenance_loop():
                 cleanup_orphan_uploads()
             except Exception as e:
                 logger.error(f"Maintenance: erro na limpeza de uploads órfãos: {e}")
+
+            try:
+                cleanup_orphan_outputs()
+            except Exception as e:
+                logger.error(f"Maintenance: erro na limpeza de saidas orfas: {e}")
+
+            try:
+                run_purge_expired_records(task_days=settings.JOB_RETENTION_DAYS)
+            except Exception as e:
+                logger.error(f"Maintenance: erro no expurgo de registros vencidos: {e}")
 
             last_daily_purge = now
 

@@ -22,7 +22,8 @@ from app.auth.security import get_current_user_id
 from app.models.job import Job, JobStatus
 from app.schemas.job import JobResponse, JobCreate, MutationType
 from app.services.storage import save_upload_file
-from app.services.job_summary import caminho_resumo, gravar_resumo, ler_resumo
+from app.services.job_summary import caminho_resumo, ler_resumo
+from app.processors import dispatch
 from app.core.rate_limiter import rate_limiter
 from app.core.config import settings
 import os
@@ -192,9 +193,17 @@ async def create_job(
         file_url=file_url
     )
     
-    db.add(job)
-    await db.commit()
-    await db.refresh(job)
+    persistido = False
+    try:
+        db.add(job)
+        await db.commit()
+        persistido = True
+        await db.refresh(job)
+    except Exception:
+        # Antes do commit o arquivo nao pertence a Job nenhum; depois dele o input e do Job
+        if not persistido and file_url and os.path.exists(file_url):
+            os.remove(file_url)
+        raise
 
     resp = JobResponse.model_validate(job)
     resp.size_bytes = 0
@@ -334,9 +343,11 @@ async def delete_job(
     user_id: uuid.UUID = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db)
 ):
-    from app.services.job_lifecycle import JobLifecycleService
+    from app.services.job_lifecycle import JobLifecycleService, MSG_EM_EXECUCAO
     sucesso, msg, del_res = await JobLifecycleService.delete_user_job(db, job_id, user_id)
     if not sucesso:
+        if msg == MSG_EM_EXECUCAO:
+            raise HTTPException(status_code=409, detail=msg)
         raise HTTPException(status_code=400 if "Falha na exclusão" in msg else 404, detail=msg)
     return {"message": msg, "details": {"removed": del_res.removed, "missing": del_res.missing}}
 
@@ -388,32 +399,8 @@ async def guest_analysis(
         base_out = os.path.join(guest_dir, "output")
 
         # 2. Executa processador correspondente assincronamente em threadpool
-        if mutation_type == MutationType.missense:
-            out_fasta = f"{base_out}_output.fasta"
-            out_tsv = f"{base_out}_relation.tsv"
-            out_dbf = f"{base_out}_dbf.fasta"
-            resumo = await run_in_threadpool(process_missense, input_file, REF_NP, out_fasta, out_tsv, out_dbf)
-
-        elif mutation_type == MutationType.indel:
-            out_fasta = f"{base_out}_output.fasta"
-            out_tsv = f"{base_out}_relation.tsv"
-            out_dbf = f"{base_out}_dbf.fasta"
-            resumo = await run_in_threadpool(process_indel, input_file, REF_NP, out_fasta, out_tsv, out_dbf)
-
-        elif mutation_type == MutationType.frameshift:
-            out_fasta = f"{base_out}_frameshift.fasta"
-            out_inframe = f"{base_out}_inframe.fasta"
-            out_ext = f"{base_out}_ext.fasta"
-            resumo = await run_in_threadpool(process_frameshift, input_file, REF_NM, NM_CDS, out_fasta, out_inframe, out_ext)
-
-        elif mutation_type == MutationType.stoploss:
-            out_fasta = f"{base_out}_output.fasta"
-            out_tsv = f"{base_out}_relation.tsv"
-            resumo = await run_in_threadpool(process_stoploss, input_file, REF_NM, NM_CDS, out_fasta, out_tsv)
-
-        else:
-            resumo = None
-        gravar_resumo(f"{base_out}_summary.json", resumo)
+        await run_in_threadpool(dispatch.executar, mutation_type, input_file, base_out,
+                                dispatch.processadores_de(globals()), REF_NP, REF_NM, NM_CDS)
 
         # 3. Compacta os arquivos de saída gerados no ZIP
         zip_path = os.path.join(guest_dir, "outputs.zip")

@@ -46,12 +46,6 @@ class Settings(BaseSettings):
     RESEND_ALERT_THRESHOLD_PERCENT: int = 80
     RESEND_HARD_BLOCK_THRESHOLD_PERCENT: int = 95
 
-    # SMTP Configuration (Fallback)
-    SMTP_HOST: str = ""
-    SMTP_PORT: int = 587
-    SMTP_USER: str = ""
-    SMTP_PASSWORD: str = ""
-    SMTP_USE_TLS: bool = True
 
 settings = Settings()
 

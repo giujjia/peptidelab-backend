@@ -16,7 +16,7 @@ from app.services.id_mapping_service import run_id_mapping
 from app.services.compare_service import run_compare, run_cross_validate
 from app.services.session_store import SheetVersionConflict
 from app.services.analysis_session import reter_sessao
-from app.services.job_summary import gravar_resumo
+from app.processors import dispatch
 from app.services.task_attempt import TentativaObsoleta, definir_tentativa, limpar_tentativa
 
 logger = logging.getLogger(__name__)
@@ -85,34 +85,14 @@ def run_job_by_id(job_id, attempt=None):
         base = os.path.join(base_storage, "outputs", str(job_id))
         os.makedirs(os.path.dirname(base), exist_ok=True)
 
-        if mutation_type == MutationType.missense:
-            out_fasta = f"{base}_output.fasta"
-            out_tsv = f"{base}_relation.tsv"
-            out_dbf = f"{base}_dbf.fasta"
-            resumo = process_missense(input_file, REF_NP, out_fasta, out_tsv, out_dbf)
-
-        elif mutation_type == MutationType.indel:
-            out_fasta = f"{base}_output.fasta"
-            out_tsv = f"{base}_relation.tsv"
-            out_dbf = f"{base}_dbf.fasta"
-            resumo = process_indel(input_file, REF_NP, out_fasta, out_tsv, out_dbf)
-
-        elif mutation_type == MutationType.frameshift:
-            out_fasta = f"{base}_frameshift.fasta"
-            out_inframe = f"{base}_inframe.fasta"
-            out_ext = f"{base}_ext.fasta"
-            resumo = process_frameshift(input_file, REF_NM, NM_CDS, out_fasta, out_inframe, out_ext)
-
-        elif mutation_type == MutationType.stoploss:
-            out_fasta = f"{base}_output.fasta"
-            out_tsv = f"{base}_relation.tsv"
-            resumo = process_stoploss(input_file, REF_NM, NM_CDS, out_fasta, out_tsv)
-
-        else:
-            raise ValueError(f"Mutation type nao suportado: {mutation_type}")
-
         # Linhas aceitas e rejeitadas ficam disponiveis para o usuario junto das saidas
-        gravar_resumo(f"{base}_summary.json", resumo)
+        saidas, _ = dispatch.executar(mutation_type, input_file, base, dispatch.processadores_de(globals()),
+                                      REF_NP, REF_NM, NM_CDS)
+        out_fasta = saidas.get("fasta")
+        out_tsv = saidas.get("relation")
+        out_dbf = saidas.get("dbf")
+        out_inframe = saidas.get("inframe")
+        out_ext = saidas.get("ext")
 
         status = JobStatus.COMPLETED
         logger.info(f"Job {job_id} processado com sucesso em memoria")

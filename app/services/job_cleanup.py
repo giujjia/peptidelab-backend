@@ -84,6 +84,17 @@ class JobCleanupService:
             logger.error(f"Erro ao validar segurança do caminho {file_path}: {e}")
             return False
 
+    def outputs_dir(self) -> Path:
+        return self.base_dir / "outputs"
+
+    def arquivos_do_job(self, job_id) -> List[str]:
+        """Arquivos em outputs com o prefixo do Job, inclusive temporarios de entrada"""
+        pasta = self.outputs_dir()
+        if not pasta.is_dir():
+            return []
+        prefixo = f"{job_id}_"
+        return [str(p) for p in pasta.iterdir() if p.name.startswith(prefixo) and p.is_file() and not p.is_symlink()]
+
     def delete_job_files(self, job: Job) -> JobDeletionResult:
         """
         Executa exclusão segura e idempotente dos arquivos do job.
@@ -99,9 +110,13 @@ class JobCleanupService:
             job.output_ext_path
         ]
         
+        # Saidas parciais e resumo seguem o prefixo <job_id>_ mesmo sem estar nos campos do Job
+        if getattr(job, "id", None) is not None:
+            candidate_paths.extend(self.arquivos_do_job(job.id))
         resumo = caminho_resumo(job)
         if resumo and os.path.exists(resumo):
             candidate_paths.append(resumo)
+        candidate_paths = list(dict.fromkeys(p for p in candidate_paths if p))
 
         if job.file_url and not job.file_url.startswith(("http://", "https://", "/api/")):
             candidate_paths.append(job.file_url)

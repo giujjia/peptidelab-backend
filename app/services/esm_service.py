@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.sync_database import SyncSessionLocal
 from app.models.async_task import AsyncTask
 from app.services.task_attempt import e_dona
+from app.services.task_status import atualizar_task
 from app.services.analysis_session import obter_sessao
 from app.processors.esm_predictor import get_predictor
 from app.services.email_service import (
@@ -16,6 +17,11 @@ from app.services.email_service import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _atualizar(task_id: str, **kwargs):
+    """Atualiza a task com a sessao deste modulo"""
+    atualizar_task(task_id, session_factory=SyncSessionLocal, **kwargs)
 
 async def criar_task(
     db: AsyncSession,
@@ -68,20 +74,6 @@ async def obter_status(db: AsyncSession, task_id: str) -> Optional[dict]:
         "total": task.total,
         "error": task.error
     }
-
-def _atualizar(task_id: str, **kwargs):
-    """Atualiza campos específicos da task salvando de volta no banco de dados (síncrono para worker)"""
-    with SyncSessionLocal() as db:
-        task = db.get(AsyncTask, task_id)
-        if task and not e_dona(task):
-            # Tentativa que perdeu a posse nao altera o estado da task
-            logger.warning(f"Task {task_id}: gravacao de tentativa obsoleta descartada {list(kwargs)}")
-            return
-        if task:
-            for key, val in kwargs.items():
-                if hasattr(task, key):
-                    setattr(task, key, val)
-            db.commit()
 
 def _obter_status_db(task_id: str) -> Optional[str]:
     """Consulta o status mais atual da task no banco de dados de forma síncrona"""

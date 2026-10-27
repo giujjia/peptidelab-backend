@@ -17,8 +17,12 @@ from app.schemas.job import MutationType
 from app.worker.job_runner import run_job_by_id, run_async_task_by_id
 from app.worker.maintenance import reap_stuck_tasks, run_purge_deleted_accounts
 
-TEST_DB_URL = "sqlite:///test_worker_sync.db"
-TEST_STORAGE = os.path.abspath(os.path.join(os.path.dirname(__file__), "test_storage_worker"))
+# Banco e storage em diretorio temporario proprio, fora da arvore do projeto
+import tempfile
+_TMP = tempfile.mkdtemp(prefix="peptidelab_worker_")
+TEST_DB_PATH = os.path.join(_TMP, "worker_sync.db")
+TEST_DB_URL = f"sqlite:///{TEST_DB_PATH}"
+TEST_STORAGE = os.path.join(_TMP, "storage")
 os.makedirs(TEST_STORAGE, exist_ok=True)
 os.environ["TEST_STORAGE_PATH"] = TEST_STORAGE
 
@@ -33,8 +37,8 @@ class TestSprint4Worker(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.engine.dispose()
-        if os.path.exists("test_worker_sync.db"):
-            os.remove("test_worker_sync.db")
+        if os.path.exists(TEST_DB_PATH):
+            os.remove(TEST_DB_PATH)
         import shutil
         if os.path.exists(TEST_STORAGE):
             shutil.rmtree(TEST_STORAGE)

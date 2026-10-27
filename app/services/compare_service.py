@@ -6,10 +6,15 @@ from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.sync_database import SyncSessionLocal
 from app.models.async_task import AsyncTask
-from app.services.task_attempt import e_dona
+from app.services.task_status import atualizar_task
 from app.services.analysis_session import obter_sessao
 
 logger = logging.getLogger(__name__)
+
+
+def _atualizar(task_id: str, **kwargs):
+    """Atualiza a task com a sessao deste modulo"""
+    atualizar_task(task_id, session_factory=SyncSessionLocal, **kwargs)
 
 
 def mapear_multiplas_origens(df_ref: pd.DataFrame, col_chave: str, col_valor: str) -> dict:
@@ -71,22 +76,6 @@ async def obter_status(db: AsyncSession, task_id: str, user_id: Optional[str] = 
         except Exception:
             pass
     return res
-
-def _atualizar(task_id: str, **kwargs):
-    """Atualiza campos específicos da task salvando de volta no banco de dados (síncrono para worker)"""
-    with SyncSessionLocal() as db:
-        task = db.get(AsyncTask, task_id)
-        if task and not e_dona(task):
-            # Tentativa que perdeu a posse nao altera o estado da task
-            logger.warning(f"Task {task_id}: gravacao de tentativa obsoleta descartada {list(kwargs)}")
-            return
-        if task:
-            for key, val in kwargs.items():
-                if key == "nova_aba":
-                    task.result_metadata = json.dumps({"nova_aba": val})
-                elif hasattr(task, key):
-                    setattr(task, key, val)
-            db.commit()
 
 def run_compare(
     task_id: str,

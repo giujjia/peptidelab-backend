@@ -152,8 +152,10 @@ class TestSprint3(unittest.IsolatedAsyncioTestCase):
     async def test_expurgo_fisico_celery(self):
         from app.worker.maintenance import run_purge_deleted_accounts
         
-        # Criar arquivos dummy
-        dummy_file = "dummy_output.txt"
+        # Arquivo dentro do storage: o expurgo so remove caminhos das raizes permitidas (C16, I24)
+        dummy_dir = os.path.join(os.environ["TEST_STORAGE_PATH"], "outputs")
+        os.makedirs(dummy_dir, exist_ok=True)
+        dummy_file = os.path.join(dummy_dir, "dummy_output.txt")
         with open(dummy_file, "w") as f:
             f.write("dados de teste")
             
@@ -188,7 +190,7 @@ class TestSprint3(unittest.IsolatedAsyncioTestCase):
             from sqlalchemy import create_engine
             
             # Inicia banco sincrono do teste
-            sync_engine = create_engine("sqlite:///test_sync.db")
+            sync_engine = create_engine(f"sqlite:///{os.path.join(os.path.dirname(os.environ['TEST_STORAGE_PATH']), 'expurgo_sync.db')}")
             Base.metadata.create_all(sync_engine)
             
             SyncSession = sessionmaker(bind=sync_engine)
@@ -230,8 +232,9 @@ class TestSprint3(unittest.IsolatedAsyncioTestCase):
 
             # Limpar o arquivo sqlite sincrono do teste
             sync_engine.dispose()
-            if os.path.exists("test_sync.db"):
-                os.remove("test_sync.db")
+            caminho_sync = sync_engine.url.database
+            if caminho_sync and os.path.exists(caminho_sync):
+                os.remove(caminho_sync)
 
         if os.path.exists(dummy_file):
             os.remove(dummy_file)
