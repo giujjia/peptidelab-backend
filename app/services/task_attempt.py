@@ -6,6 +6,7 @@ nova tentativa) sao descartadas. Fora do worker nada muda
 """
 import logging
 import threading
+from contextlib import contextmanager
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -53,3 +54,32 @@ def verificar_posse() -> None:
         task = db.get(AsyncTask, atual[0])
         if task is None or not e_dona(task):
             raise TentativaObsoleta(f"Tentativa {atual[1]} da task {atual[0]} perdeu a posse")
+
+
+@contextmanager
+def posse_exclusiva():
+    """Mantem a linha da task travada enquanto o bloco grava resultados
+
+    Cancelamento e nova tentativa alteram essa linha, entao esperam a gravacao terminar;
+    se a posse ja foi perdida, levanta TentativaObsoleta antes de gravar
+    """
+    atual = tentativa_atual()
+    if atual is None:
+        yield
+        return
+    from sqlalchemy import select
+    from app.core.sync_database import SyncSessionLocal
+    from app.models.async_task import AsyncTask
+    with SyncSessionLocal() as db:
+        consulta = select(AsyncTask).where(AsyncTask.id == atual[0])
+        if db.bind.dialect.name != "sqlite":
+            consulta = consulta.with_for_update()
+        task = db.execute(consulta).scalar_one_or_none()
+        if task is None or not e_dona(task):
+            db.rollback()
+            raise TentativaObsoleta(f"Tentativa {atual[1]} da task {atual[0]} perdeu a posse")
+        try:
+            yield
+        finally:
+            # Sem alteracoes na linha; encerrar a transacao solta a trava
+            db.rollback()

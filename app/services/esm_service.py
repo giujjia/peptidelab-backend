@@ -7,7 +7,6 @@ from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.sync_database import SyncSessionLocal
 from app.models.async_task import AsyncTask
-from app.services.task_attempt import e_dona
 from app.services.task_status import atualizar_task
 from app.services.analysis_session import obter_sessao
 from app.processors.esm_predictor import get_predictor
@@ -100,34 +99,22 @@ def _registrar_metricas_finais(
     try:
         with SyncSessionLocal() as db:
             task = db.get(AsyncTask, task_id)
-            if task and e_dona(task):
-                created_at = _norm(task.created_at)
-                started_at = _norm(task.started_at)
-                finished_at = now_utc
-
-                queue_time = max(0.0, round((started_at - created_at).total_seconds(), 2))
-                execution_time = max(0.0, round((finished_at - started_at).total_seconds(), 2))
-                total_time = max(0.0, round((finished_at - created_at).total_seconds(), 2))
-
-                meta = {}
-                if task.result_metadata:
-                    try:
-                        meta = json.loads(task.result_metadata)
-                    except Exception:
-                        meta = {}
-
-                meta["metrics"] = {
-                    "created_at": created_at.isoformat(),
-                    "started_at": started_at.isoformat(),
-                    "finished_at": finished_at.isoformat(),
-                    "queue_time_seconds": queue_time,
-                    "execution_time_seconds": execution_time,
-                    "total_time_seconds": total_time,
-                    "attempts": task.attempts or 1,
-                    "max_attempts": task.max_attempts or 3
-                }
-                task.result_metadata = json.dumps(meta)
-                db.commit()
+            tempos = (task.created_at, task.started_at, task.attempts, task.max_attempts) if task else None
+        if tempos:
+            created_at, started_at = _norm(tempos[0]), _norm(tempos[1])
+            finished_at = now_utc
+            metricas = {
+                "created_at": created_at.isoformat(),
+                "started_at": started_at.isoformat(),
+                "finished_at": finished_at.isoformat(),
+                "queue_time_seconds": max(0.0, round((started_at - created_at).total_seconds(), 2)),
+                "execution_time_seconds": max(0.0, round((finished_at - started_at).total_seconds(), 2)),
+                "total_time_seconds": max(0.0, round((finished_at - created_at).total_seconds(), 2)),
+                "attempts": tempos[2] or 1,
+                "max_attempts": tempos[3] or 3,
+            }
+            # Mesma gravacao condicional do status: tentativa obsoleta ou task cancelada nao mudam
+            atualizar_task(task_id, session_factory=SyncSessionLocal, metrics=metricas)
     except Exception as meta_err:
         logger.warning(f"Nao foi possivel gravar metricas finais da task {task_id}: {meta_err}")
 

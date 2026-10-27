@@ -39,10 +39,11 @@ class DiskSheetsCache(collections.abc.MutableMapping):
         return df
 
     def __setitem__(self, key: str, value: pd.DataFrame):
-        from app.services.task_attempt import verificar_posse
-        verificar_posse()
-        # Aba lida antes so e gravada se ninguem a alterou nesse intervalo
-        versao = self.store.escrever_aba(key, value, versao_esperada=self._versoes_lidas.get(key.lower()))
+        from app.services.task_attempt import posse_exclusiva
+        # Posse conferida com a linha da task travada ate o fim da gravacao, sem janela entre as duas
+        with posse_exclusiva():
+            # Aba lida antes so e gravada se ninguem a alterou nesse intervalo
+            versao = self.store.escrever_aba(key, value, versao_esperada=self._versoes_lidas.get(key.lower()))
         self._versoes_lidas[key.lower()] = versao
 
     def __delitem__(self, key: str):

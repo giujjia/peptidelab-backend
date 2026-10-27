@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException, Q
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy import update as sa_update
 
 from app.auth.security import get_current_user_id, get_optional_user_id
 from app.core.database import get_db
@@ -1041,11 +1042,17 @@ async def cancel_task(
     if task.user_id and task.user_id != uid_str:
         raise HTTPException(status_code=404, detail="Task nao encontrada")
 
-    if task.status in ("pending", "running"):
-        task.status = "cancelled"
-        await db.commit()
+    # Condicional no proprio UPDATE: nao transforma em cancelada uma task que o worker acabou de concluir
+    res = await db.execute(
+        sa_update(AsyncTask)
+        .where(AsyncTask.id == task_id, AsyncTask.status.in_(("pending", "running")))
+        .values(status="cancelled")
+    )
+    await db.commit()
+    if res.rowcount == 1:
         return {"message": "Tarefa cancelada com sucesso", "status": "cancelled"}
 
+    await db.refresh(task)
     if task.status == "cancelled":
         return {"message": "Tarefa já estava cancelada", "status": "cancelled"}
 
