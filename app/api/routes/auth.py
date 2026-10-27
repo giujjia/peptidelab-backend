@@ -28,7 +28,8 @@ from app.schemas.user import (
 from app.core.config import settings
 from app.auth.security import get_password_hash, verify_password, create_access_token, get_current_user_id, JWT_SECRET, JWT_ALGORITHM, security
 from app.core.rate_limiter import rate_limiter, get_client_ip
-from app.services.email_validator_service import verificar_registro_mx_fail_open
+from app.core.login_lockout import esta_bloqueado, registrar_falha, limpar_falhas
+from app.services.email_validator_service import verificar_email_dominio
 from app.services.email_usage_service import (
     verificar_cooldown_e_limite_diario,
     registrar_envio_rate_limit,
@@ -37,8 +38,6 @@ from app.services.email_usage_service import (
     mascarar_email,
 )
 from app.services.email_service import enviar_email_verificacao, enviar_email_recuperacao
-import time
-from threading import Lock
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +51,7 @@ async def registrar_usuario(
 ):
     try:
         # 1. Validação prévia de e-mail (Formato + MX Fail-Open + Domínio Descartável)
-        valido_mx, msg_mx = verificar_registro_mx_fail_open(req.email)
+        valido_mx, msg_mx = await verificar_email_dominio(req.email)
         if not valido_mx:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -158,35 +157,6 @@ async def registrar_usuario(
             detail="Falha ao registrar usuário. Tente novamente."
         )
 
-tentativas_login = {}
-lock_tentativas = Lock()
-
-def registrar_falha_login(chave: str, limite: int = 10, janela_bloqueio: int = 900) -> bool:
-    agora = time.time()
-    with lock_tentativas:
-        dados = tentativas_login.get(chave, {"count": 0, "locked_until": 0})
-        if dados["locked_until"] > agora:
-            return True
-        dados["count"] += 1
-        if dados["count"] >= limite:
-            dados["locked_until"] = agora + janela_bloqueio
-            tentativas_login[chave] = dados
-            return True
-        tentativas_login[chave] = dados
-        return False
-
-def resetar_falhas_login(chave: str):
-    with lock_tentativas:
-        tentativas_login.pop(chave, None)
-
-def verificar_bloqueio_login(chave: str) -> bool:
-    agora = time.time()
-    with lock_tentativas:
-        dados = tentativas_login.get(chave)
-        if dados and dados["locked_until"] > agora:
-            return True
-        return False
-
 @router.post("/login", response_model=TokenResponse, dependencies=[Depends(rate_limiter(limite=5, janela=60))])
 async def login_usuario(
     req: UserLogin,
@@ -194,9 +164,8 @@ async def login_usuario(
     db: AsyncSession = Depends(get_db)
 ):
     ip = get_client_ip(request)
-    chave_bloqueio = f"lock:{req.email}:{ip}"
 
-    if verificar_bloqueio_login(chave_bloqueio):
+    if await esta_bloqueado(req.email, ip):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Conta temporariamente bloqueada por excesso de tentativas de login. Tente novamente em 15 minutos."
@@ -213,7 +182,7 @@ async def login_usuario(
         )
 
     if not user or not verify_password(req.password, user.hashed_password):
-        bloqueado = registrar_falha_login(chave_bloqueio)
+        bloqueado = await registrar_falha(req.email, ip)
         if bloqueado:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -230,7 +199,7 @@ async def login_usuario(
             detail="Conta não verificada. Por favor, confirme seu e-mail."
         )
 
-    resetar_falhas_login(chave_bloqueio)
+    await limpar_falhas(req.email, ip)
 
     try:
         # Reativar conta se estiver inativa ou deletada
@@ -384,7 +353,7 @@ async def reenviar_verificacao(
     email_norm = req.email.strip().lower()
 
     # 1. Validação prévia (Formato + MX Fail-Open + Domínio Descartável)
-    valido_mx, msg_mx = verificar_registro_mx_fail_open(email_norm)
+    valido_mx, msg_mx = await verificar_email_dominio(email_norm)
     if not valido_mx:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -408,6 +377,10 @@ async def reenviar_verificacao(
         )
 
     resposta_generica = {"message": "Se houver uma conta pendente de verificação associada a este e-mail, enviaremos uma nova mensagem."}
+
+    # Cooldown e limite diario contam todo pedido aceito, antes de saber se a conta existe,
+    # para que inexistente, pendente e confirmada respondam igual nas mesmas sequencias
+    await registrar_envio_rate_limit(db, email_norm)
 
     result = await db.execute(select(User).where(User.email == email_norm))
     user = result.scalars().first()
@@ -441,10 +414,8 @@ async def reenviar_verificacao(
         db.add(reg_verificacao)
         await db.commit()
 
-    # Resposta igual em qualquer caso para nao revelar a conta; falha nao consome o cooldown
-    if await enviar_email_verificacao(db, user.email, token_raw, reason="resend"):
-        await registrar_envio_rate_limit(db, user.email)
-    else:
+    # Resposta igual em qualquer caso para nao revelar a conta
+    if not await enviar_email_verificacao(db, user.email, token_raw, reason="resend"):
         logger.warning(f"Reenvio de verificacao nao entregue para a conta {user.id}")
     return resposta_generica
 
@@ -466,7 +437,7 @@ async def solicitar_recuperacao(
     result = await db.execute(select(User).where(User.email == email_norm))
     user = result.scalars().first()
     if not user:
-        logger.info(f"Forgot password requested for non-existent email: {req.email}")
+        logger.info("Forgot password requested for an address without account")
         return resposta_generica
 
     stmt = (
@@ -558,10 +529,18 @@ async def redefinir_senha(
             detail="Usuario nao encontrado"
         )
 
-    reset_rec.used_at = datetime.now(timezone.utc)
+    agora = datetime.now(timezone.utc)
+    reset_rec.used_at = agora
     user.hashed_password = get_password_hash(req.new_password)
     db.add(reset_rec)
     db.add(user)
+    # Nova senha encerra todas as sessoes e invalida outros links de recuperacao pendentes
+    await db.execute(
+        update(Session).where(Session.user_id == user.id, Session.revoked_at.is_(None)).values(revoked_at=agora)
+    )
+    await db.execute(
+        update(PasswordReset).where(PasswordReset.user_id == user.id, PasswordReset.used_at.is_(None)).values(used_at=agora)
+    )
     await db.commit()
 
     return {"message": "Senha redefinida com sucesso"}

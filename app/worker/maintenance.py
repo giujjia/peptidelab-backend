@@ -176,7 +176,7 @@ def run_purge_deleted_accounts():
         usuarios = db.execute(stmt_users).scalars().all()
         
         for user in usuarios:
-            logger.info(f"Maintenance Purge: expurgando usuário {user.id} ({user.email})")
+            logger.info(f"Maintenance Purge: expurgando usuário {user.id}")
             
             # 1. Remover arquivos físicos e registros de Jobs
             stmt_jobs = select(Job).where(Job.user_id == user.id)

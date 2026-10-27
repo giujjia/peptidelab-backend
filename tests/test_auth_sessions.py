@@ -5,7 +5,7 @@ import sys
 import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
 
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
@@ -159,7 +159,7 @@ class TestAuthSessions(unittest.IsolatedAsyncioTestCase):
     async def test_cadastro_pendente_nao_devolve_token(self):
         settings.REQUIRE_EMAIL_VERIFICATION = True
         with patch("app.api.routes.auth.enviar_email_verificacao", return_value=True), \
-             patch("app.api.routes.auth.verificar_registro_mx_fail_open", return_value=(True, "")):
+             patch("app.api.routes.auth.verificar_email_dominio", AsyncMock(return_value=(True, ""))):
             resp = self.client.post("/api/v1/auth/register", json={"email": "pendente@example.com", "password": "senha123"})
         self.assertEqual(resp.status_code, 201)
         self.assertFalse(resp.json()["is_verified"])

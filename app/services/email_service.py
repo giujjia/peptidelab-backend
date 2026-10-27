@@ -1,5 +1,6 @@
+import html
 import logging
-from typing import Optional
+from typing import Optional, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -203,8 +204,15 @@ def _link_analise(session_id: Optional[str], job_id: Optional[str]) -> str:
     return f"{settings.FRONTEND_URL}/analysis" + (f"?job_id={job_id}" if job_id else "")
 
 
+def _nome_seguro(sheet_name) -> Tuple[str, str]:
+    """Nome da aba para o texto e para o HTML; vem da entrada do usuario e nao pode virar marcacao"""
+    texto = " ".join(str(sheet_name).split())[:120]
+    return texto, html.escape(texto, quote=True)
+
+
 def _conteudo_conclusao(sheet_name: str, total_linhas: int, task_id, job_id, session_id):
     link = _link_analise(session_id, job_id)
+    sheet_name, sheet_html = _nome_seguro(sheet_name)
     assunto = f"ESM-1v Analysis Completed ({sheet_name}) — PeptideLab"
     idempotency_key = f"peptidelab-esm-{task_id}-done" if task_id else None
 
@@ -230,7 +238,7 @@ def _conteudo_conclusao(sheet_name: str, total_linhas: int, task_id, job_id, ses
         <div style="border: 1px solid #e2e8f0; border-top: none; padding: 30px; border-radius: 0 0 8px 8px; background-color: #ffffff;">
             <h2 style="color: #1a1540; margin-top: 0;">Analysis Completed</h2>
             <p>Hello,</p>
-            <p>The <strong>ESM-1v</strong> pathogenicity scoring for dataset <strong>{sheet_name}</strong> has finished successfully.</p>
+            <p>The <strong>ESM-1v</strong> pathogenicity scoring for dataset <strong>{sheet_html}</strong> has finished successfully.</p>
             <p style="background-color: #f8fafc; padding: 12px; border-radius: 6px; border: 1px solid #e2e8f0;">
                 📊 <strong>Total mutations processed:</strong> {total_linhas}
             </p>
@@ -250,6 +258,7 @@ def _conteudo_conclusao(sheet_name: str, total_linhas: int, task_id, job_id, ses
 
 def _conteudo_falha(sheet_name: str, task_id, job_id, session_id):
     link = _link_analise(session_id, job_id)
+    sheet_name, sheet_html = _nome_seguro(sheet_name)
     assunto = f"ESM-1v Analysis Failed ({sheet_name}) — PeptideLab"
     idempotency_key = f"peptidelab-esm-{task_id}-error" if task_id else None
 
@@ -273,7 +282,7 @@ def _conteudo_falha(sheet_name: str, task_id, job_id, session_id):
         <div style="border: 1px solid #e2e8f0; border-top: none; padding: 30px; border-radius: 0 0 8px 8px; background-color: #ffffff;">
             <h2 style="color: #c53030; margin-top: 0;">Analysis Unsuccessful</h2>
             <p>Hello,</p>
-            <p>The <strong>ESM-1v</strong> pathogenicity scoring for dataset <strong>{sheet_name}</strong> could not be completed.</p>
+            <p>The <strong>ESM-1v</strong> pathogenicity scoring for dataset <strong>{sheet_html}</strong> could not be completed.</p>
             <p style="background-color: #fff5f5; padding: 12px; border-radius: 6px; border: 1px solid #fed7d7; color: #c53030;">
                 The task encountered an error during execution and could not be finalized. No partial results were persisted.
             </p>

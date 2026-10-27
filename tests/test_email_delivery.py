@@ -210,13 +210,13 @@ class TestRetornoDoEnvioNasRotas(unittest.TestCase):
         self.assertEqual(resp.status_code, 201, resp.text)
         self.assertIs(resp.json()["verification_email_sent"], False)
 
-    def test_reenvio_nao_entregue_nao_consome_cooldown(self):
+    def test_reenvio_nao_entregue_responde_igual_e_aplica_cooldown(self):
+        # Politica do C14 (I49): o cooldown vale para todo pedido aceito, entregue ou nao
         with mock.patch("app.api.routes.auth.enviar_email_verificacao", mock.AsyncMock(return_value=False)):
             self.client.post("/api/v1/auth/register", json={"email": "r@example.com", "password": "senha123"})
             r1 = self.client.post("/api/v1/auth/resend-verification", json={"email": "r@example.com"})
             r2 = self.client.post("/api/v1/auth/resend-verification", json={"email": "r@example.com"})
-        self.assertEqual((r1.status_code, r2.status_code), (200, 200))
-        self.assertEqual(self._cooldowns(), 0)
+        self.assertEqual((r1.status_code, r2.status_code), (200, 429))
 
     def test_cadastro_entregue_registra_cooldown(self):
         with mock.patch("app.api.routes.auth.enviar_email_verificacao", mock.AsyncMock(return_value=True)):
