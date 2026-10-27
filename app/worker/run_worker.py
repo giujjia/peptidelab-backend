@@ -16,6 +16,7 @@ from app.core.sync_database import SyncSessionLocal
 from app.models.job import Job, JobStatus
 from app.models.async_task import AsyncTask
 from app.worker.job_runner import run_job_by_id, run_async_task_by_id
+from app.services.esm_service import retomar_notificacoes_pendentes
 from app.worker.maintenance import (
     reap_stuck_tasks,
     run_sessions_cleanup,
@@ -143,6 +144,10 @@ def run_maintenance_loop():
                 reap_stuck_tasks()
             except Exception as e:
                 logger.error(f"Maintenance: erro no Reaper: {e}")
+            try:
+                retomar_notificacoes_pendentes()
+            except Exception as e:
+                logger.error(f"Maintenance: erro na retomada de notificacoes: {e}")
             last_reap = now
             
         # 2. Cleanup de sessões analíticas e checagem de saúde de disco a cada 10 min (600s)

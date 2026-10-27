@@ -1,7 +1,8 @@
 import uuid
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from sqlalchemy import update
 from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.sync_database import SyncSessionLocal
@@ -146,32 +147,82 @@ def _registrar_metricas_finais(
         kwargs["error"] = error
     _atualizar(task_id, **kwargs)
 
+# Notificacao fica registrada em result_metadata e e retomada pela manutencao do worker
+NOTIF_MAX_TENTATIVAS = 5
+NOTIF_ENVIANDO_EXPIRA = timedelta(minutes=5)
+NOTIF_JANELA_RETOMADA = timedelta(hours=24)
+NOTIF_ESPERA_RETOMADA = timedelta(minutes=2)
+
+
+def _meta(task) -> dict:
+    try:
+        return json.loads(task.result_metadata) if task.result_metadata else {}
+    except Exception:
+        return {}
+
+
+def _trocar_estado_notificacao(task_id: str, novo: dict, exigir_texto=None):
+    """Grava o estado da notificacao; com exigir_texto so grava se ninguem alterou o metadata antes
+
+    Devolve o texto gravado ou None quando outro processo chegou primeiro
+    """
+    with SyncSessionLocal() as db:
+        task = db.get(AsyncTask, task_id)
+        if not task:
+            return None
+        meta = _meta(task)
+        meta["notification"] = {**meta.get("notification", {}), **novo}
+        texto = json.dumps(meta)
+        stmt = update(AsyncTask).where(AsyncTask.id == task_id)
+        if exigir_texto is not None:
+            stmt = stmt.where(AsyncTask.result_metadata == exigir_texto) if exigir_texto != "" \
+                else stmt.where(AsyncTask.result_metadata.is_(None))
+        res = db.execute(stmt.values(result_metadata=texto))
+        db.commit()
+        return texto if res.rowcount == 1 else None
+
+
 def despachar_notificacao_task(
     task_id: str,
     tipo: str,  # "done" ou "error"
     sheet_name: str,
     destinatario: str,
     total_linhas: int = 0,
-    job_id: Optional[str] = None
+    job_id: Optional[str] = None,
+    session_id: Optional[str] = None
 ) -> bool:
-    """Dispara notificação por e-mail com idempotência e até 2 retentativas em caso de falha de rede"""
+    """Dispara notificação por e-mail com idempotência e até 2 retentativas em caso de falha de rede
+
+    O estado fica em result_metadata.notification (sending, sent, failed) para a retomada
+    """
     import time
 
-    # Verifica se já foi enviada para evitar duplicatas (idempotência)
     try:
         with SyncSessionLocal() as db:
             task = db.get(AsyncTask, task_id)
-            if task and task.result_metadata:
-                try:
-                    meta = json.loads(task.result_metadata)
-                    notif_state = meta.get("notification", {})
-                    if notif_state.get("status") == "sent":
-                        logger.info(f"Notificacao da task {task_id} ja enviada previamente. Ignorando envio duplicado.")
-                        return True
-                except Exception:
-                    pass
+            existe = task is not None
+            texto_atual = (task.result_metadata or "") if existe else ""
+            estado = _meta(task).get("notification", {}) if existe else {}
+            session_id = session_id or (task.session_id if existe else None)
     except Exception as db_err:
-        logger.debug(f"Aviso ao verificar estado prévio da task {task_id}: {db_err}")
+        logger.warning(f"Notificacao da task {task_id} adiada, banco indisponivel: {db_err}")
+        return False
+
+    if estado.get("status") == "sent":
+        logger.info(f"Notificacao da task {task_id} ja enviada previamente. Ignorando envio duplicado.")
+        return True
+    anteriores = estado.get("attempts", 0)
+
+    # Reserva o envio; quem nao conseguir trocar o estado deixa para o outro processo
+    # Sem linha da task nao ha estado para registrar; o envio segue sem retomada
+    agora = datetime.now(timezone.utc)
+    reservado = _trocar_estado_notificacao(task_id, {
+        "requested": True, "status": "sending", "type": tipo, "recipient": destinatario,
+        "updated_at": agora.isoformat(), "attempts": anteriores,
+    }, exigir_texto=texto_atual) if existe else ""
+    if reservado is None:
+        logger.info(f"Notificacao da task {task_id} ja esta sendo tratada por outro processo")
+        return False
 
     sucesso = False
     tentativas = 0
@@ -186,14 +237,16 @@ def despachar_notificacao_task(
                     sheet_name=sheet_name,
                     total_linhas=total_linhas,
                     task_id=task_id,
-                    job_id=job_id
+                    job_id=job_id,
+                    session_id=session_id
                 )
             elif tipo == "error":
                 sucesso = enviar_email_falha_task_sync(
                     destinatario=destinatario,
                     sheet_name=sheet_name,
                     task_id=task_id,
-                    job_id=job_id
+                    job_id=job_id,
+                    session_id=session_id
                 )
             if not sucesso and tentativas < max_send_attempts:
                 time.sleep(1.0)
@@ -204,29 +257,65 @@ def despachar_notificacao_task(
 
     # Atualiza metadado da notificação sem tocar no status biológico ou na sessão
     try:
-        with SyncSessionLocal() as db:
-            task = db.get(AsyncTask, task_id)
-            if task:
-                meta = {}
-                if task.result_metadata:
-                    try:
-                        meta = json.loads(task.result_metadata)
-                    except Exception:
-                        meta = {}
-                meta["notification"] = {
-                    "requested": True,
-                    "status": "sent" if sucesso else "failed",
-                    "recipient": destinatario,
-                    "sent_at": datetime.now(timezone.utc).isoformat() if sucesso else None,
-                    "attempts": tentativas,
-                    "error": None if sucesso else "Falha no provedor de e-mail"
-                }
-                task.result_metadata = json.dumps(meta)
-                db.commit()
+        _trocar_estado_notificacao(task_id, {
+            "status": "sent" if sucesso else "failed",
+            "sent_at": datetime.now(timezone.utc).isoformat() if sucesso else None,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "attempts": anteriores + tentativas,
+            "error": None if sucesso else "Falha no provedor de e-mail",
+        })
     except Exception as db_err:
-        logger.debug(f"Aviso ao salvar metadado de notificacao da task {task_id}: {db_err}")
+        logger.warning(f"Aviso ao salvar metadado de notificacao da task {task_id}: {db_err}")
 
     return sucesso
+
+
+def _precisa_retomar(task, agora: datetime) -> bool:
+    estado = _meta(task).get("notification", {})
+    status = estado.get("status")
+    if status == "sent" or estado.get("attempts", 0) >= NOTIF_MAX_TENTATIVAS:
+        return False
+    if status == "sending":
+        try:
+            desde = datetime.fromisoformat(estado.get("updated_at"))
+        except Exception:
+            return True
+        return agora - desde > NOTIF_ENVIANDO_EXPIRA
+    return True
+
+
+def retomar_notificacoes_pendentes() -> int:
+    """Envia notificacoes de tarefas terminadas que nunca sairam ou falharam; devolve quantas tentou"""
+    agora = datetime.now(timezone.utc)
+    with SyncSessionLocal() as db:
+        candidatas = db.query(AsyncTask).filter(
+            AsyncTask.status.in_(("done", "error")),
+            AsyncTask.finished_at >= agora - NOTIF_JANELA_RETOMADA,
+            AsyncTask.finished_at <= agora - NOTIF_ESPERA_RETOMADA,
+        ).all()
+        pendentes = []
+        for task in candidatas:
+            try:
+                payload = json.loads(task.payload) if task.payload else {}
+            except Exception:
+                continue
+            if not (payload.get("notify_email") and payload.get("user_email")):
+                continue
+            if _precisa_retomar(task, agora):
+                pendentes.append((task.id, task.status, task.progress, payload))
+
+    for task_id, status, progresso, payload in pendentes:
+        logger.info(f"Retomando notificacao pendente da task {task_id}")
+        despachar_notificacao_task(
+            task_id=task_id,
+            tipo=status,
+            sheet_name=payload.get("sheet_name", "analysis"),
+            destinatario=payload["user_email"],
+            total_linhas=progresso or 0,
+            job_id=payload.get("job_id"),
+        )
+    return len(pendentes)
+
 
 def _posicao_inteira(valor) -> int:
     # Aceita 3, 3.0 e "3"; rejeita fracionario, vazio e texto sem truncar

@@ -1,15 +1,24 @@
 import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Tuple, Dict, Any
+from typing import Tuple, Dict, Any, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, delete
+from sqlalchemy import select, func, delete, update, text
 
 from app.core.config import settings
 from app.models.email_log import EmailLog
 from app.models.email_rate_limit import EmailRateLimit
 
 logger = logging.getLogger(__name__)
+
+# Estados de EmailLog: reservado antes do provedor, depois enviado, simulado, falhou ou bloqueado
+RESERVADO = "reserved"
+ENVIADO = "sent"
+SIMULADO = "simulated"
+FALHOU = "failed"
+BLOQUEADO = "blocked"
+# Consomem cota: envio aceito pelo provedor, reserva em curso e o legado success
+STATUS_DE_USO = (ENVIADO, RESERVADO, "success")
 
 def mascarar_email(email: str) -> str:
     if not email or "@" not in email:
@@ -103,7 +112,7 @@ async def obter_uso_mensal_utc(db: AsyncSession) -> Tuple[int, datetime]:
 
     stmt = select(func.count(EmailLog.id)).where(
         EmailLog.created_at >= inicio_mes_utc,
-        EmailLog.status == "success"
+        EmailLog.status.in_(STATUS_DE_USO)
     )
     res = await db.execute(stmt)
     total = res.scalar() or 0
@@ -152,3 +161,53 @@ async def registrar_log_envio(
 
     uso_total, _ = await obter_uso_mensal_utc(db)
     logger.info(f"[EMAIL AUDIT] Status={status} | Reason={reason} | To={email_mascarado} | Provider={provider} | UsoMensal={uso_total}/{settings.RESEND_MONTHLY_LIMIT}")
+
+
+def _inicio_mes_utc() -> datetime:
+    agora = datetime.now(timezone.utc)
+    return datetime(agora.year, agora.month, 1, tzinfo=timezone.utc)
+
+
+def _motivo_bloqueio(uso: int, tipo_envio: str) -> Optional[str]:
+    limite = settings.RESEND_MONTHLY_LIMIT
+    pct = (uso / limite) * 100.0 if limite > 0 else 0.0
+    if uso >= limite:
+        return f"cota mensal atingida ({uso}/{limite})"
+    if pct >= settings.RESEND_HARD_BLOCK_THRESHOLD_PERCENT and tipo_envio == "resend":
+        return f"reenvios bloqueados com cota em {pct:.1f}%"
+    if pct >= settings.RESEND_ALERT_THRESHOLD_PERCENT:
+        logger.critical(f"ALERT: Cota mensal do Resend em {pct:.1f}% ({uso}/{limite} e-mails enviados no mês).")
+    return None
+
+
+def reservar_envio(session, email: str, reason: str, provider: str, tipo_envio: str):
+    """Reserva uma unidade da cota antes de chamar o provedor; devolve o id do log ou None se bloqueado
+
+    Recebe Session sincrona. No PostgreSQL a contagem e a reserva ficam sob a mesma trava
+    """
+    if session.bind.dialect.name == "postgresql":
+        session.execute(text("SELECT pg_advisory_xact_lock(hashtext('email_quota'))"))
+    uso = session.execute(select(func.count(EmailLog.id)).where(
+        EmailLog.created_at >= _inicio_mes_utc(),
+        EmailLog.status.in_(STATUS_DE_USO)
+    )).scalar() or 0
+    motivo = _motivo_bloqueio(uso, tipo_envio) if provider == "resend" else None
+    log = EmailLog(
+        masked_email=mascarar_email(email),
+        recipient_hash=gerar_hash_email(email),
+        reason=reason,
+        status=BLOQUEADO if motivo else RESERVADO,
+        provider=provider,
+    )
+    session.add(log)
+    session.commit()
+    if motivo:
+        logger.error(f"[EMAIL AUDIT] Envio bloqueado: {motivo} | Reason={reason} | To={log.masked_email}")
+        return None
+    return log.id
+
+
+def finalizar_envio(session, log_id, status: str) -> None:
+    """Registra o desfecho do envio reservado"""
+    session.execute(update(EmailLog).where(EmailLog.id == log_id).values(status=status))
+    session.commit()

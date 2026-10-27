@@ -115,8 +115,12 @@ async def registrar_usuario(
                 db.add(reg_verificacao)
                 await db.commit()
 
-            await enviar_email_verificacao(db, novo_user.email, token_raw, reason="register")
-            await registrar_envio_rate_limit(db, novo_user.email)
+            # Conta existe mesmo sem entrega; o reenvio continua disponivel e o cooldown nao e consumido
+            email_enviado = await enviar_email_verificacao(db, novo_user.email, token_raw, reason="register")
+            if email_enviado:
+                await registrar_envio_rate_limit(db, novo_user.email)
+            else:
+                logger.warning(f"Conta {novo_user.id} criada sem entrega do e-mail de verificacao")
 
         resposta = {
             "id": str(novo_user.id),
@@ -124,6 +128,8 @@ async def registrar_usuario(
             "role": novo_user.role,
             "is_verified": novo_user.is_verified,
         }
+        if settings.REQUIRE_EMAIL_VERIFICATION:
+            resposta["verification_email_sent"] = bool(email_enviado)
 
         # Auto-login apenas para conta ja verificada, com sessao persistida e revogavel
         if novo_user.is_verified:
@@ -435,8 +441,11 @@ async def reenviar_verificacao(
         db.add(reg_verificacao)
         await db.commit()
 
-    await enviar_email_verificacao(db, user.email, token_raw, reason="resend")
-    await registrar_envio_rate_limit(db, user.email)
+    # Resposta igual em qualquer caso para nao revelar a conta; falha nao consome o cooldown
+    if await enviar_email_verificacao(db, user.email, token_raw, reason="resend"):
+        await registrar_envio_rate_limit(db, user.email)
+    else:
+        logger.warning(f"Reenvio de verificacao nao entregue para a conta {user.id}")
     return resposta_generica
 
 @router.post("/forgot-password", status_code=200, dependencies=[Depends(rate_limiter(limite=3, janela=300))])
@@ -479,7 +488,9 @@ async def solicitar_recuperacao(
     await db.commit()
     logger.info(f"Forgot password token created for user: {user.id}")
 
-    await enviar_email_recuperacao(db, user.email, token_raw)
+    if not await enviar_email_recuperacao(db, user.email, token_raw):
+        # Resposta generica preservada; o usuario pode pedir de novo
+        logger.warning(f"E-mail de recuperacao nao entregue para a conta {user.id}")
     return resposta_generica
 
 @router.get("/admin/email-usage", status_code=200)
