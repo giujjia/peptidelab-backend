@@ -19,10 +19,10 @@ app/data/
 *.log
 
 # Arquivos temporarios de teste locais
-test_*.fasta
-test_*.tsv
-test_*.txt
-test_*.py
+/test_*.fasta
+/test_*.tsv
+/test_*.txt
+/test_*.py
 link_job.py
 *.db
 
