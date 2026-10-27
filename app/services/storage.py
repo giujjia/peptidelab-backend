@@ -16,7 +16,7 @@ ALLOWED_MIME_TYPES = {
     "application/octet-stream"
 }
 
-async def save_upload_file(upload_file: UploadFile, category: str = "jobs") -> str:
+async def save_upload_file(upload_file: UploadFile, category: str = "jobs", allowed_extensions=None) -> str:
     base_uploads = os.path.join(os.environ.get("TEST_STORAGE_PATH", "/app/storage"), "uploads")
     category_path = os.path.join(base_uploads, category)
     if not os.path.exists(category_path):
@@ -24,7 +24,8 @@ async def save_upload_file(upload_file: UploadFile, category: str = "jobs") -> s
 
     filename = upload_file.filename or "unknown.txt"
     ext = os.path.splitext(filename)[1].lower()
-    if ext not in ALLOWED_EXTENSIONS:
+    # Cada rota informa os formatos que realmente consegue ler
+    if ext not in (allowed_extensions or ALLOWED_EXTENSIONS):
         raise ValueError(f"Extensao de arquivo nao permitida: {ext}")
 
     content_type = upload_file.content_type

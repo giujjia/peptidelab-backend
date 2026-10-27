@@ -123,6 +123,14 @@ class AnalysisSession:
         self._write_metadata("last_accessed_at", val)
 
     @property
+    def connected_job_info(self) -> Optional[Dict[str, Any]]:
+        return self._read_metadata("connected_job_info", None)
+
+    @connected_job_info.setter
+    def connected_job_info(self, val: Optional[Dict[str, Any]]):
+        self._write_metadata("connected_job_info", val)
+
+    @property
     def retain_until(self) -> float:
         return self._read_metadata("retain_until", 0.0)
 

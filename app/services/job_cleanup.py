@@ -4,6 +4,7 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from typing import List
 from app.models.job import Job
+from app.services.job_summary import caminho_resumo
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,10 @@ class JobCleanupService:
             job.output_ext_path
         ]
         
+        resumo = caminho_resumo(job)
+        if resumo and os.path.exists(resumo):
+            candidate_paths.append(resumo)
+
         if job.file_url and not job.file_url.startswith(("http://", "https://", "/api/")):
             candidate_paths.append(job.file_url)
 

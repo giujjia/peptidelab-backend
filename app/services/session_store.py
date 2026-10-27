@@ -230,6 +230,7 @@ class SessionStore:
         offset = (page - 1) * page_size
         if not colunas_visiveis:
             return {
+                "sheet_name": info["original_name"],
                 "columns": [],
                 "all_columns": todas_colunas,
                 "data": [],
@@ -256,6 +257,7 @@ class SessionStore:
                 if v is None:
                     registro[k] = ""
         return {
+            "sheet_name": info["original_name"],
             "columns": colunas_visiveis,
             "all_columns": todas_colunas,
             "data": data,

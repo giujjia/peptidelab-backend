@@ -180,8 +180,9 @@ class TestProcessorToAnalysisBridge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status_code, 200, resp.text)
         corpo = resp.json()
         nome = next(iter(corpo["sheets"]))
-        self.assertEqual(corpo["total_rows"][nome] if isinstance(corpo["total_rows"], dict) else corpo["total_rows"], 2)
-        self.assertEqual(corpo["columns"][nome], HEADER)
+        # Formato unico de sessao (C13): colunas e total por aba
+        self.assertEqual(corpo["sheets"][nome]["row_count"], 2)
+        self.assertEqual(corpo["sheets"][nome]["columns"], list(HEADER))
 
     async def test_add_protein_id_usa_relacao_conectada(self):
         resultados = pd.DataFrame({"Peptide": ["MAAAGAAAAAR", "MCCCVCCCCCK", "NAOEXISTE"]}).to_csv(index=False).encode()

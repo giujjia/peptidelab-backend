@@ -22,6 +22,7 @@ from app.auth.security import get_current_user_id
 from app.models.job import Job, JobStatus
 from app.schemas.job import JobResponse, JobCreate, MutationType
 from app.services.storage import save_upload_file
+from app.services.job_summary import caminho_resumo, gravar_resumo, ler_resumo
 from app.core.rate_limiter import rate_limiter
 from app.core.config import settings
 import os
@@ -90,6 +91,49 @@ def _erro_cota() -> HTTPException:
         ),
     )
 
+# Entrada do Processor e lida como texto linha a linha
+JOB_INPUT_EXTENSIONS = {".txt", ".tsv", ".csv"}
+
+
+def _formato_invalido(ext: str) -> str:
+    return f"Unsupported file type '{ext or 'none'}'. Use a text file: .txt, .tsv or .csv"
+
+
+# Saidas que cada tipo de mutacao gera, na ordem de exibicao
+SAIDAS_POR_MUTACAO = {
+    "missense": ("relation", "fasta", "dbf"),
+    "indel": ("relation", "fasta", "dbf"),
+    "frameshift": ("fasta", "inframe", "ext"),
+    "stoploss": ("relation", "fasta"),
+}
+
+
+def _saidas_por_tipo(job: Job):
+    caminhos = {
+        "fasta": job.output_fasta_path,
+        "relation": job.output_dbpepmutref_path,
+        "dbf": job.output_dbf_path,
+        "inframe": job.output_inframe_path,
+        "ext": job.output_ext_path,
+    }
+    tipo = job.mutation_type.value if hasattr(job.mutation_type, "value") else str(job.mutation_type)
+    return [(t, caminhos[t]) for t in SAIDAS_POR_MUTACAO.get(tipo, tuple(caminhos))]
+
+
+async def _job_concluido_do_usuario(db: AsyncSession, job_id: str, user_id: uuid.UUID) -> Job:
+    try:
+        job_uuid = uuid.UUID(job_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Job not found or access denied")
+    result = await db.execute(select(Job).where(Job.id == job_uuid, Job.user_id == user_id))
+    job = result.scalars().first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found or access denied")
+    if job.status != JobStatus.COMPLETED:
+        raise HTTPException(status_code=400, detail="Job is not completed yet")
+    return job
+
+
 @router.post("/", response_model=JobResponse, status_code=201, dependencies=[Depends(rate_limiter(limite=5, janela=60))])
 async def create_job(
     mutation_type: MutationType = Form(...),
@@ -116,6 +160,9 @@ async def create_job(
     if usage >= settings.USER_STORAGE_QUOTA:
         raise _erro_cota()
 
+    if input_mode not in ("text", "file"):
+        raise HTTPException(status_code=400, detail="Invalid input_mode")
+
     if input_mode == "text":
         if not input_text:
             raise HTTPException(status_code=400, detail="Text input is required when input_mode is 'text'")
@@ -128,7 +175,7 @@ async def create_job(
         if not file:
             raise HTTPException(status_code=400, detail="File is required when input_mode is 'file'")
         try:
-            file_url = await save_upload_file(file)
+            file_url = await save_upload_file(file, allowed_extensions=JOB_INPUT_EXTENSIONS)
             uploaded_size = os.path.getsize(file_url) if os.path.exists(file_url) else 0
             if usage + uploaded_size > settings.USER_STORAGE_QUOTA:
                 if os.path.exists(file_url):
@@ -174,6 +221,71 @@ async def list_jobs(
         resps.append(resp)
     return resps
 
+@router.get("/{job_id}/outputs/zip")
+async def download_all_outputs_zip(
+    job_id: str,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    try:
+        job_uuid = uuid.UUID(job_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Job not found or access denied")
+
+    result = await db.execute(
+        select(Job).where(Job.id == job_uuid, Job.user_id == user_id)
+    )
+    job = result.scalars().first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found or access denied")
+    
+    if job.status != JobStatus.COMPLETED:
+        raise HTTPException(status_code=400, detail="Job is not completed yet")
+        
+    paths = [
+        job.output_fasta_path,
+        job.output_dbpepmutref_path,
+        job.output_dbf_path,
+        job.output_inframe_path,
+        job.output_ext_path,
+    ]
+    resumo = caminho_resumo(job)
+    if resumo:
+        paths.append(resumo)
+    existing_paths = [p for p in paths if p and os.path.exists(p)]
+    
+    if not existing_paths:
+        raise HTTPException(status_code=404, detail="No output files found")
+
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, "a", zipfile.ZIP_DEFLATED, False) as zip_file:
+        for file_path in existing_paths:
+            filename = os.path.basename(file_path)
+            zip_file.write(file_path, arcname=filename)
+            
+    zip_buffer.seek(0)
+    
+    return StreamingResponse(
+        zip_buffer, 
+        media_type="application/zip", 
+        headers={"Content-Disposition": f"attachment; filename=peptidelab_job_{job_id}_outputs.zip"}
+    )
+
+@router.get("/{job_id}/outputs")
+async def list_outputs(
+    job_id: str,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    """Saidas produzidas pelo tipo de mutacao do Job e resumo de linhas aceitas e rejeitadas"""
+    job = await _job_concluido_do_usuario(db, job_id, user_id)
+    saidas = [
+        {"type": tipo, "available": bool(path and os.path.exists(path))}
+        for tipo, path in _saidas_por_tipo(job)
+    ]
+    return {"job_id": str(job.id), "mutation_type": job.mutation_type, "outputs": saidas, "summary": ler_resumo(job)}
+
+
 @router.get("/{job_id}/outputs/{file_type}")
 async def download_output(
     job_id: str,
@@ -216,53 +328,6 @@ async def download_output(
     filename = os.path.basename(path)
     return FileResponse(path, media_type="text/plain", filename=filename)
 
-@router.get("/{job_id}/outputs/zip")
-async def download_all_outputs_zip(
-    job_id: str,
-    user_id: uuid.UUID = Depends(get_current_user_id),
-    db: AsyncSession = Depends(get_db)
-):
-    try:
-        job_uuid = uuid.UUID(job_id)
-    except ValueError:
-        raise HTTPException(status_code=404, detail="Job not found or access denied")
-
-    result = await db.execute(
-        select(Job).where(Job.id == job_uuid, Job.user_id == user_id)
-    )
-    job = result.scalars().first()
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found or access denied")
-    
-    if job.status != JobStatus.COMPLETED:
-        raise HTTPException(status_code=400, detail="Job is not completed yet")
-        
-    paths = [
-        job.output_fasta_path,
-        job.output_dbpepmutref_path,
-        job.output_dbf_path,
-        job.output_inframe_path,
-        job.output_ext_path,
-    ]
-    existing_paths = [p for p in paths if p and os.path.exists(p)]
-    
-    if not existing_paths:
-        raise HTTPException(status_code=404, detail="No output files found")
-
-    zip_buffer = io.BytesIO()
-    with zipfile.ZipFile(zip_buffer, "a", zipfile.ZIP_DEFLATED, False) as zip_file:
-        for file_path in existing_paths:
-            filename = os.path.basename(file_path)
-            zip_file.write(file_path, arcname=filename)
-            
-    zip_buffer.seek(0)
-    
-    return StreamingResponse(
-        zip_buffer, 
-        media_type="application/zip", 
-        headers={"Content-Disposition": f"attachment; filename=peptidelab_job_{job_id}_outputs.zip"}
-    )
-
 @router.delete("/{job_id}", status_code=200)
 async def delete_job(
     job_id: str,
@@ -298,6 +363,9 @@ async def guest_analysis(
     else:
         if not file:
             raise HTTPException(status_code=400, detail="File is required when input_mode is 'file'")
+        ext = os.path.splitext(file.filename or "")[1].lower()
+        if ext not in JOB_INPUT_EXTENSIONS:
+            raise HTTPException(status_code=400, detail=_formato_invalido(ext))
         # Limite de 100 KB
         content = await file.read(100 * 1024 + 1)
         if len(content) > 100 * 1024:
@@ -324,24 +392,28 @@ async def guest_analysis(
             out_fasta = f"{base_out}_output.fasta"
             out_tsv = f"{base_out}_relation.tsv"
             out_dbf = f"{base_out}_dbf.fasta"
-            await run_in_threadpool(process_missense, input_file, REF_NP, out_fasta, out_tsv, out_dbf)
+            resumo = await run_in_threadpool(process_missense, input_file, REF_NP, out_fasta, out_tsv, out_dbf)
 
         elif mutation_type == MutationType.indel:
             out_fasta = f"{base_out}_output.fasta"
             out_tsv = f"{base_out}_relation.tsv"
             out_dbf = f"{base_out}_dbf.fasta"
-            await run_in_threadpool(process_indel, input_file, REF_NP, out_fasta, out_tsv, out_dbf)
+            resumo = await run_in_threadpool(process_indel, input_file, REF_NP, out_fasta, out_tsv, out_dbf)
 
         elif mutation_type == MutationType.frameshift:
             out_fasta = f"{base_out}_frameshift.fasta"
             out_inframe = f"{base_out}_inframe.fasta"
             out_ext = f"{base_out}_ext.fasta"
-            await run_in_threadpool(process_frameshift, input_file, REF_NM, NM_CDS, out_fasta, out_inframe, out_ext)
+            resumo = await run_in_threadpool(process_frameshift, input_file, REF_NM, NM_CDS, out_fasta, out_inframe, out_ext)
 
         elif mutation_type == MutationType.stoploss:
             out_fasta = f"{base_out}_output.fasta"
             out_tsv = f"{base_out}_relation.tsv"
-            await run_in_threadpool(process_stoploss, input_file, REF_NM, NM_CDS, out_fasta, out_tsv)
+            resumo = await run_in_threadpool(process_stoploss, input_file, REF_NM, NM_CDS, out_fasta, out_tsv)
+
+        else:
+            resumo = None
+        gravar_resumo(f"{base_out}_summary.json", resumo)
 
         # 3. Compacta os arquivos de saída gerados no ZIP
         zip_path = os.path.join(guest_dir, "outputs.zip")

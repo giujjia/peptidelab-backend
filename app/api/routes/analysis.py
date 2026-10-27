@@ -1,3 +1,4 @@
+import re
 import os
 import io
 import uuid
@@ -32,6 +33,9 @@ LIMITE_EDICAO = [Depends(rate_limiter(limite=30, janela=60))]
 LIMITE_TAREFA = [Depends(rate_limiter(limite=10, janela=60))]
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(SCRIPT_DIR)))
+# Formatos que o servidor consegue ler; .xls exigiria xlrd, que nao esta instalado
+ANALYSIS_EXTENSIONS = (".xlsx", ".csv")
+
 EXAMPLE_DATA_PATH = os.path.join(PROJECT_ROOT, "app", "static", "examples", "analysis_example.xlsx")
 COMPARE_EXAMPLE_A_PATH = os.path.join(PROJECT_ROOT, "app", "static", "examples", "compare_example_a.xlsx")
 COMPARE_EXAMPLE_B_PATH = os.path.join(PROJECT_ROOT, "app", "static", "examples", "compare_example_b.xlsx")
@@ -57,14 +61,14 @@ async def upload_analysis_file(
                 continue
                 
             ext = os.path.splitext(file.filename)[1].lower()
-            if ext not in (".xlsx", ".xls", ".csv"):
-                raise HTTPException(status_code=400, detail=f"Formato nao suportado ({file.filename}). Use .xlsx, .xls ou .csv")
+            if ext not in ANALYSIS_EXTENSIONS:
+                raise HTTPException(status_code=400, detail=f"Unsupported format ({file.filename}). Use .xlsx or .csv")
                 
             base_name = os.path.splitext(file.filename)[0].lower()
 
             try:
                 try:
-                    temp_path = await save_upload_file(file, category="analysis")
+                    temp_path = await save_upload_file(file, category="analysis", allowed_extensions=set(ANALYSIS_EXTENSIONS))
                 except ValueError as val_err:
                     raise HTTPException(status_code=400, detail=str(val_err))
 
@@ -328,13 +332,13 @@ async def import_files_to_session(
                 continue
 
             ext = os.path.splitext(file.filename)[1].lower()
-            if ext not in (".xlsx", ".xls", ".csv"):
-                raise HTTPException(status_code=400, detail=f"Formato nao suportado ({file.filename}). Use .xlsx, .xls ou .csv")
+            if ext not in ANALYSIS_EXTENSIONS:
+                raise HTTPException(status_code=400, detail=f"Unsupported format ({file.filename}). Use .xlsx or .csv")
 
             base_name = os.path.splitext(file.filename)[0].lower().replace(" ", "_")
 
             try:
-                temp_path = await save_upload_file(file, category="analysis")
+                temp_path = await save_upload_file(file, category="analysis", allowed_extensions=set(ANALYSIS_EXTENSIONS))
             except ValueError as val_err:
                 raise HTTPException(status_code=400, detail=str(val_err))
 
@@ -463,6 +467,22 @@ async def listar_tasks_usuario(
     ]
 
 
+def _info_job(job, df) -> dict:
+    tipo = job.mutation_type.value if hasattr(job.mutation_type, "value") else str(job.mutation_type)
+    return {"mutation_type": tipo, "dbpepmutref_rows": len(df)}
+
+
+def _resposta_sessao(session, sheets_info: dict) -> dict:
+    """Formato unico de sessao aberta: abas com colunas e total, e Job conectado"""
+    return {
+        "session_id": session.session_id,
+        "sheets": sheets_info,
+        "connected_job_id": session.connected_job_id,
+        "connected_job_info": session.connected_job_info,
+        "retain_until": session.retain_until or None,
+    }
+
+
 @router.post("/load-job-session/{job_id}")
 async def carregar_sessao_de_job(
     job_id: str,
@@ -489,21 +509,18 @@ async def carregar_sessao_de_job(
 
     try:
         df = pd.read_csv(job.output_dbpepmutref_path, sep="\t")
-        sheet_name = f"{job.mutation_type}_peptides"
+        sheet_name = f"{_info_job(job, df)['mutation_type']}_peptides"
         sheets = {sheet_name: df}
 
         session = criar_sessao(sheets, str(user_id))
         session.connected_job_id = job_id
+        session.connected_job_info = _info_job(job, df)
         session.dbpepmutref = df
 
-        return {
-            "session_id": session.session_id,
-            "sheets": {name: d.to_dict(orient="records")[:50] for name, d in sheets.items()},
-            "columns": {name: d.columns.tolist() for name, d in sheets.items()},
-            "total_rows": {name: len(d) for name, d in sheets.items()},
-            "column_mapping": session.column_mapping,
-            "connected_job_id": job_id
-        }
+        # Mesmo formato do upload e da reabertura
+        return _resposta_sessao(session, sheets_info={
+            name: {"columns": d.columns.tolist(), "row_count": len(d)} for name, d in sheets.items()
+        })
     except Exception as e:
         logger.error(f"Erro ao carregar sessão a partir do job {job_id}: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
@@ -550,6 +567,7 @@ async def conectar_job(
         df = pd.read_csv(job.output_dbpepmutref_path, sep="\t")
         session.dbpepmutref = df
         session.connected_job_id = req.job_id
+        session.connected_job_info = _info_job(job, df)
 
         return {
             "success": True,
@@ -563,9 +581,13 @@ async def conectar_job(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+class DisconnectJobRequest(BaseModel):
+    session_id: str
+
+
 @router.post("/disconnect-job")
 async def desconectar_job(
-    req: ColumnMappingRequest,
+    req: DisconnectJobRequest,
     user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
 ):
     """Desconecta Job da sessao"""
@@ -575,6 +597,7 @@ async def desconectar_job(
         raise HTTPException(status_code=404, detail="Sessao nao encontrada")
 
     session.connected_job_id = None
+    session.connected_job_info = None
     session.dbpepmutref = None
     return {"success": True}
 
@@ -722,7 +745,29 @@ class RemoveContaminantsRequest(BaseModel):
     session_id: str
     sheet_name: str
     target_column: str
+    # Expressao regular, sem diferenciar maiusculas
     keyword: str = "contaminant"
+    # Sem persistir: so conta e mostra exemplos do que seria removido
+    dry_run: bool = False
+
+
+MAX_PATTERN_LENGTH = 200
+AMOSTRA_REMOCAO = 5
+
+
+def _compilar_padrao(padrao: str):
+    if not padrao or len(padrao) > MAX_PATTERN_LENGTH:
+        raise HTTPException(status_code=400, detail=f"Pattern must have 1 to {MAX_PATTERN_LENGTH} characters")
+    try:
+        return re.compile(padrao, re.IGNORECASE)
+    except re.error as e:
+        raise HTTPException(status_code=400, detail=f"Invalid regular expression: {e}")
+
+
+def _previa_remocao(df: pd.DataFrame, removidas, coluna: str) -> dict:
+    valores = df.loc[removidas, coluna].astype(str).head(AMOSTRA_REMOCAO).tolist()
+    return {"dry_run": True, "removed_count": int(removidas.sum()), "remaining_count": int((~removidas).sum()),
+            "sample_removed": valores}
 
 @router.post("/remove-contaminants", dependencies=LIMITE_EDICAO)
 async def remove_contaminants(
@@ -742,18 +787,21 @@ async def remove_contaminants(
     if req.target_column not in df.columns:
         raise HTTPException(status_code=400, detail=f"Coluna '{req.target_column}' nao encontrada na sheet")
 
+    padrao = _compilar_padrao(req.keyword)
     try:
         initial_count = len(df)
-        mask = ~df[req.target_column].astype(str).str.contains(req.keyword, case=False, na=False)
-        df_filtered = df[mask].copy()
+        removidas = df[req.target_column].astype(str).str.contains(padrao, na=False)
+        if req.dry_run:
+            return _previa_remocao(df, removidas, req.target_column)
+        df_filtered = df[~removidas].copy()
         removed_count = initial_count - len(df_filtered)
-        
+
         session.sheets[req.sheet_name.lower()] = df_filtered
         data = session.get_sheet_data(req.sheet_name.lower())
         
         return {
             "success": True, 
-            "message": f"{removed_count} linhas contendo '{req.keyword}' foram removidas",
+            "message": f"{removed_count} rows matching '{req.keyword}' were removed",
             "removed_count": removed_count,
             "data": data
         }
@@ -769,6 +817,7 @@ class FilterNumericRequest(BaseModel):
     target_column: str
     operator: str
     threshold: float
+    dry_run: bool = False
 
 @router.post("/filter-numeric", dependencies=LIMITE_EDICAO)
 async def filter_numeric(
@@ -806,9 +855,12 @@ async def filter_numeric(
         elif req.operator == "==":
             mask = col_numeric == req.threshold
             
-        df_filtered = df[mask.fillna(False)].copy()
+        mantidas = mask.fillna(False).astype(bool)
+        if req.dry_run:
+            return _previa_remocao(df, ~mantidas, req.target_column)
+        df_filtered = df[mantidas].copy()
         removed_count = initial_count - len(df_filtered)
-        
+
         session.sheets[req.sheet_name.lower()] = df_filtered
         data = session.get_sheet_data(req.sheet_name.lower())
         
@@ -844,12 +896,7 @@ async def reopen_session(
             continue
         sheets_info[name] = {"columns": pagina["all_columns"], "row_count": pagina["total_rows"]}
 
-    return {
-        "session_id": session.session_id,
-        "sheets": sheets_info,
-        "connected_job_id": session.connected_job_id,
-        "retain_until": session.retain_until or None,
-    }
+    return _resposta_sessao(session, sheets_info)
 
 
 @router.delete("/session/{session_id}")
