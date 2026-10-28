@@ -9,7 +9,7 @@ import asyncio
 import logging
 import pandas as pd
 from typing import Dict, List, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -183,6 +183,9 @@ class ToggleColumnsRequest(BaseModel):
     session_id: str
     sheet_name: str
     hidden_columns: List[str]
+    # Pagina e busca da tela, para a resposta nao trocar a tabela filtrada pela aba inteira
+    page: int = Field(1, ge=1)
+    search: Optional[str] = None
 
 @router.post("/toggle-columns")
 async def toggle_columns(
@@ -198,7 +201,7 @@ async def toggle_columns(
     hidden = session.hidden_columns
     hidden[req.sheet_name.lower()] = req.hidden_columns
     session.hidden_columns = hidden
-    data = session.get_sheet_data(req.sheet_name.lower())
+    data = session.get_sheet_data(req.sheet_name.lower(), req.page, search=req.search)
 
     return {"success": True, "data": data}
 

@@ -245,3 +245,22 @@ class TestNomesDeAbaNoExcel:
         assert analysis._nome_aba_excel("Dados", usados) == "Dados"
         assert analysis._nome_aba_excel("dados", usados) == "dados_1"
         assert analysis._nome_aba_excel("History", usados) == "History_"
+
+
+class TestColunasComBuscaAtiva:
+    """F04"""
+
+    def test_resposta_respeita_a_busca_da_tela(self, sessoes):
+        s = analysis_session.criar_sessao({"t": pd.DataFrame({"p": ["PEPTIDE_ONE", "PEPTIDE_TWO"], "pos": [1, 2]})})
+        resp = TestClient(app).post("/api/v1/analysis/toggle-columns", json={
+            "session_id": s.session_id, "sheet_name": "t", "hidden_columns": ["pos"], "search": "PEPTIDE_TWO"})
+        assert resp.status_code == 200
+        dados = resp.json()["data"]
+        assert dados["total_rows"] == 1
+        assert dados["columns"] == ["p"]
+
+    def test_sem_busca_continua_devolvendo_a_aba_inteira(self, sessoes):
+        s = analysis_session.criar_sessao({"t": pd.DataFrame({"p": ["a", "b"], "pos": [1, 2]})})
+        resp = TestClient(app).post("/api/v1/analysis/toggle-columns", json={
+            "session_id": s.session_id, "sheet_name": "t", "hidden_columns": []})
+        assert resp.json()["data"]["total_rows"] == 2
