@@ -35,8 +35,9 @@ from app.worker import job_runner  # noqa: E402
 
 
 class TestVagaDeTarefa:
-    def test_duas_submissoes_simultaneas_respeitam_limite_de_uma(self):
-        sid = str(uuid.uuid4())
+    def test_duas_submissoes_simultaneas_respeitam_limite_de_uma(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(analysis_session, "SESSIONS_DIR", str(tmp_path / "sessions"))
+        sid = analysis_session.criar_sessao({"a": pd.DataFrame({"chave": [1]})}).session_id
 
         async def enviar():
             async with AsyncSessionLocal() as db:

@@ -26,7 +26,7 @@ from app.services.gene_lookup import locci_to_gene_symbols, GeneReferenceUnavail
 from app.services.compare_service import mapear_multiplas_origens
 from app.core.rate_limiter import rate_limiter
 from app.services.analysis_limits import (
-    ler_planilha, validar_quantidade_arquivos, validar_volume, vaga_de_tarefa
+    ler_planilha, validar_quantidade_arquivos, validar_volume, vaga_de_tarefa, trava_de_tarefas
 )
 
 logger = logging.getLogger(__name__)
@@ -959,15 +959,19 @@ async def reopen_session(
 async def delete_session(
     session_id: str,
     user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
+    db: AsyncSession = Depends(get_db),
 ):
     """Remove sessao por acao explicita do usuario; tarefa ativa impede a exclusao"""
     uid_str = str(user_id) if user_id else None
     session = obter_sessao(session_id, uid_str)
     if not session:
         raise HTTPException(status_code=404, detail="Sessao nao encontrada")
-    if session_id in sessoes_com_tarefa_ativa([session_id]):
-        raise HTTPException(status_code=409, detail="This session has a running background task. Cancel it before deleting the session.")
-    remover_sessao(session_id)
+    # Mesma trava da criacao de tarefa, para nenhuma ser aceita entre a checagem e a remocao
+    async with trava_de_tarefas(db):
+        if session_id in sessoes_com_tarefa_ativa([session_id]):
+            raise HTTPException(status_code=409, detail="This session has a running background task. Cancel it before deleting the session.")
+        remover_sessao(session_id)
+        await db.rollback()
     return {"success": True}
 
 

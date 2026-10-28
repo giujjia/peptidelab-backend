@@ -95,18 +95,30 @@ def _trava_local() -> asyncio.Lock:
 
 
 @contextlib.asynccontextmanager
-async def vaga_de_tarefa(db, user_id: Optional[str], session_id: str):
-    """Reserva a vaga: limites conferidos e tarefa criada dentro do mesmo bloco
-
-    A trava consultiva e da transacao e so solta no commit que grava a nova tarefa,
-    entao duas submissoes simultaneas nao passam pela mesma contagem
-    """
+async def trava_de_tarefas(db):
+    """Trava da criacao de tarefas; a consultiva do PostgreSQL so solta no fim da transacao"""
     async with _trava_local():
         if db.bind.dialect.name == "postgresql":
             await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:chave))"), {"chave": TRAVA_TAREFAS})
         try:
-            await verificar_tarefas_ativas(db, user_id, session_id)
             yield
         except BaseException:
             await db.rollback()
             raise
+
+
+@contextlib.asynccontextmanager
+async def vaga_de_tarefa(db, user_id: Optional[str], session_id: str):
+    """Reserva a vaga: limites conferidos e tarefa criada dentro do mesmo bloco
+
+    A trava so solta no commit que grava a nova tarefa, entao duas submissoes
+    simultaneas nao passam pela mesma contagem e a exclusao da sessao espera
+    """
+    from app.services.analysis_session import sessao_existe
+
+    async with trava_de_tarefas(db):
+        # A sessao pode ter sido excluida entre a leitura da rota e a trava
+        if not sessao_existe(session_id):
+            raise HTTPException(status_code=404, detail="Sessao nao encontrada")
+        await verificar_tarefas_ativas(db, user_id, session_id)
+        yield

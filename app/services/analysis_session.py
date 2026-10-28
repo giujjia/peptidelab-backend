@@ -277,6 +277,11 @@ def obter_sessao(session_id: str, user_id: Optional[str] = None) -> Optional[Ana
     return session
 
 
+def sessao_existe(session_id: str) -> bool:
+    db_path = _caminho_sessao(session_id)
+    return db_path is not None and os.path.exists(db_path)
+
+
 def remover_sessao(session_id: str):
     """Remove sessao do disco"""
     db_path = _caminho_sessao(session_id)

@@ -1,4 +1,3 @@
-"""Publicacao reversivel de referencias com consumidores pausados (revisao Ponytail de 27/10/2026, I28)"""
 import asyncio
 import io
 import json
