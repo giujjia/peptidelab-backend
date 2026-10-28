@@ -63,8 +63,8 @@ class TestSprint4(unittest.IsolatedAsyncioTestCase):
             shutil.rmtree(TEST_STORAGE)
 
     async def test_cota_armazenamento_e_exclusao(self):
-        # Configurar cota baixa para teste (50 bytes)
-        settings.USER_STORAGE_QUOTA = 50
+        # Cota baixa: o arquivo de 100 bytes estoura; a entrada nova de 13 bytes com reserva 3x (52) cabe (C18)
+        settings.USER_STORAGE_QUOTA = 60
 
         # Criar arquivo dummy
         dummy_file = os.path.join(TEST_STORAGE, "large_output.txt")

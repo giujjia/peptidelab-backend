@@ -2,6 +2,7 @@ import uuid
 import json
 import logging
 import pandas as pd
+from app.core.config import settings
 from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.sync_database import SyncSessionLocal
@@ -27,6 +28,14 @@ def mapear_multiplas_origens(df_ref: pd.DataFrame, col_chave: str, col_valor: st
         if str(valor) not in valores:
             valores.append(str(valor))
     return {chave: "|".join(valores) for chave, valores in mapa.items()}
+
+
+def linhas_do_cruzamento(chaves_a: pd.Series, chaves_b: pd.Series) -> int:
+    """Linhas de um merge inner: soma, por chave, de ocorrencias em A vezes ocorrencias em B"""
+    # pandas junta chaves vazias entre si, por isso elas tambem contam
+    conta_a = chaves_a.value_counts(dropna=False)
+    conta_b = chaves_b.value_counts(dropna=False)
+    return int(conta_a.mul(conta_b, fill_value=0).sum())
 
 
 async def criar_task(
@@ -106,6 +115,15 @@ def run_compare(
         return
     if col_key not in df_b.columns:
         _atualizar(task_id, status="error", error=f"Coluna '{col_key}' nao encontrada em '{sheet_b}'")
+        return
+
+    # Cruzamento por chave multiplica as linhas repetidas; o volume previsto e conferido antes
+    previstas = linhas_do_cruzamento(df_a[col_key], df_b[col_key])
+    colunas = len(df_a.columns) + len(df_b.columns) - 1
+    if previstas > settings.ANALYSIS_MAX_ROWS or previstas * colunas > settings.ANALYSIS_MAX_CELLS:
+        _atualizar(task_id, status="error", error=(
+            f"Comparison would produce {previstas} rows ({previstas * colunas} cells), above the limit of "
+            f"{settings.ANALYSIS_MAX_ROWS} rows or {settings.ANALYSIS_MAX_CELLS} cells. Use a more specific key."))
         return
 
     try:

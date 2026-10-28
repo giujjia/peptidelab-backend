@@ -1,11 +1,14 @@
 """Limites de custo das rotas publicas da Analysis Tool"""
+import asyncio
+import contextlib
+import weakref
 import zipfile
 from typing import Dict, List, Optional
 
 import pandas as pd
 from fastapi import HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from app.core.config import settings
 
@@ -75,3 +78,35 @@ async def verificar_tarefas_ativas(db, user_id: Optional[str], session_id: str) 
             status_code=429,
             detail=f"Limite de {limite} tarefa(s) em andamento atingido. Aguarde a conclusao ou cancele uma tarefa.",
         )
+
+
+# Serializa contagem e criacao de tarefas neste processo; no PostgreSQL a trava consultiva vale entre processos
+_travas_por_loop: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+TRAVA_TAREFAS = "peptidelab_async_task_quota"
+
+
+def _trava_local() -> asyncio.Lock:
+    # asyncio.Lock pertence a um event loop; cada loop tem a sua
+    loop = asyncio.get_running_loop()
+    trava = _travas_por_loop.get(loop)
+    if trava is None:
+        trava = _travas_por_loop[loop] = asyncio.Lock()
+    return trava
+
+
+@contextlib.asynccontextmanager
+async def vaga_de_tarefa(db, user_id: Optional[str], session_id: str):
+    """Reserva a vaga: limites conferidos e tarefa criada dentro do mesmo bloco
+
+    A trava consultiva e da transacao e so solta no commit que grava a nova tarefa,
+    entao duas submissoes simultaneas nao passam pela mesma contagem
+    """
+    async with _trava_local():
+        if db.bind.dialect.name == "postgresql":
+            await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:chave))"), {"chave": TRAVA_TAREFAS})
+        try:
+            await verificar_tarefas_ativas(db, user_id, session_id)
+            yield
+        except BaseException:
+            await db.rollback()
+            raise

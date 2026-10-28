@@ -1,4 +1,7 @@
-import re
+import time
+
+import regex
+from starlette.concurrency import run_in_threadpool
 import os
 import io
 import uuid
@@ -23,7 +26,7 @@ from app.services.gene_lookup import locci_to_gene_symbols, GeneReferenceUnavail
 from app.services.compare_service import mapear_multiplas_origens
 from app.core.rate_limiter import rate_limiter
 from app.services.analysis_limits import (
-    ler_planilha, validar_quantidade_arquivos, validar_volume, verificar_tarefas_ativas
+    ler_planilha, validar_quantidade_arquivos, validar_volume, vaga_de_tarefa
 )
 
 logger = logging.getLogger(__name__)
@@ -200,6 +203,14 @@ async def toggle_columns(
     return {"success": True, "data": data}
 
 
+def _textos_como_texto(planilha) -> None:
+    """Texto iniciado por = que o openpyxl gravaria como formula fica como texto explicito"""
+    for linha in planilha.iter_rows():
+        for celula in linha:
+            if celula.data_type == "f" and isinstance(celula.value, str):
+                celula.data_type = "s"
+
+
 @router.get("/download/{session_id}")
 async def download_excel(
     session_id: str,
@@ -221,12 +232,14 @@ async def download_excel(
             df_export = df[visible_cols]
 
             if search:
+                # Texto literal, como a busca da tela; nunca interpretado como regex
                 mask = df_export.astype(str).apply(
-                    lambda row: row.str.contains(search, case=False, na=False)
+                    lambda row: row.str.contains(search, case=False, na=False, regex=False)
                 ).any(axis=1)
                 df_export = df_export[mask]
 
             df_export.to_excel(writer, sheet_name=sheet_name[:31], index=False)
+            _textos_como_texto(writer.sheets[sheet_name[:31]])
 
     output.seek(0)
     return StreamingResponse(
@@ -756,13 +769,38 @@ MAX_PATTERN_LENGTH = 200
 AMOSTRA_REMOCAO = 5
 
 
+# Prazos da regex do usuario: por celula e para a coluna inteira
+REGEX_TEMPO_CELULA = 0.1
+REGEX_TEMPO_TOTAL = 10.0
+
+
+class RegexLenta(Exception):
+    """Avaliacao da expressao passou do prazo"""
+
+
 def _compilar_padrao(padrao: str):
     if not padrao or len(padrao) > MAX_PATTERN_LENGTH:
         raise HTTPException(status_code=400, detail=f"Pattern must have 1 to {MAX_PATTERN_LENGTH} characters")
     try:
-        return re.compile(padrao, re.IGNORECASE)
-    except re.error as e:
+        # Pacote regex aceita timeout na busca; o re da biblioteca padrao nao
+        return regex.compile(padrao, regex.IGNORECASE)
+    except regex.error as e:
         raise HTTPException(status_code=400, detail=f"Invalid regular expression: {e}")
+
+
+def _linhas_que_casam(valores: pd.Series, padrao) -> pd.Series:
+    """Mascara das celulas que casam com o padrao, com prazo por celula e prazo total"""
+    prazo_final = time.monotonic() + REGEX_TEMPO_TOTAL
+    resultado = []
+    for valor in valores.astype(str):
+        restante = prazo_final - time.monotonic()
+        if restante <= 0:
+            raise RegexLenta()
+        try:
+            resultado.append(padrao.search(valor, timeout=min(REGEX_TEMPO_CELULA, restante)) is not None)
+        except TimeoutError:
+            raise RegexLenta()
+    return pd.Series(resultado, index=valores.index, dtype=bool)
 
 
 def _previa_remocao(df: pd.DataFrame, removidas, coluna: str) -> dict:
@@ -791,7 +829,8 @@ async def remove_contaminants(
     padrao = _compilar_padrao(req.keyword)
     try:
         initial_count = len(df)
-        removidas = df[req.target_column].astype(str).str.contains(padrao, na=False)
+        # Fora do event loop: uma expressao cara nao trava as demais requisicoes
+        removidas = await run_in_threadpool(_linhas_que_casam, df[req.target_column], padrao)
         if req.dry_run:
             return _previa_remocao(df, removidas, req.target_column)
         df_filtered = df[~removidas].copy()
@@ -806,6 +845,8 @@ async def remove_contaminants(
             "removed_count": removed_count,
             "data": data
         }
+    except RegexLenta:
+        raise HTTPException(status_code=400, detail="Pattern takes too long to evaluate on this sheet. Simplify the regular expression.")
     except SheetVersionConflict as e:
         raise HTTPException(status_code=409, detail=f"{e}. Reload the sheet and try again")
     except Exception as e:
@@ -980,21 +1021,22 @@ async def run_esm1v(
             user_email = user.email
             notify_email = bool(req.notify_email)
 
-    await verificar_tarefas_ativas(db, uid_str, req.session_id)
-    task_id = await criar_task(
-        db=db,
-        session_id=req.session_id,
-        sheet_name=req.sheet_name,
-        col_sequence=req.col_sequence,
-        col_position=req.col_position,
-        col_old_aa=req.col_old_aa,
-        col_new_aa=req.col_new_aa,
-        total_rows=total_rows,
-        user_id=uid_str,
-        user_email=user_email,
-        notify_email=notify_email,
-        job_id=req.job_id
-    )
+    # Contagem e criacao protegidas juntas contra submissoes simultaneas
+    async with vaga_de_tarefa(db, uid_str, req.session_id):
+        task_id = await criar_task(
+            db=db,
+            session_id=req.session_id,
+            sheet_name=req.sheet_name,
+            col_sequence=req.col_sequence,
+            col_position=req.col_position,
+            col_old_aa=req.col_old_aa,
+            col_new_aa=req.col_new_aa,
+            total_rows=total_rows,
+            user_id=uid_str,
+            user_email=user_email,
+            notify_email=notify_email,
+            job_id=req.job_id
+        )
 
     return {
         "task_id": task_id,
@@ -1094,15 +1136,16 @@ async def run_id_mapping(
         raise HTTPException(status_code=400, detail=f"Coluna '{req.col_origin}' nao encontrada na sheet")
 
     total_rows = len(df)
-    await verificar_tarefas_ativas(db, uid_str, req.session_id)
-    task_id = await criar_id_task(
-        db,
-        req.session_id,
-        req.sheet_name,
-        req.col_origin,
-        total_rows,
-        user_id=uid_str
-    )
+    # Contagem e criacao protegidas juntas contra submissoes simultaneas
+    async with vaga_de_tarefa(db, uid_str, req.session_id):
+        task_id = await criar_id_task(
+            db,
+            req.session_id,
+            req.sheet_name,
+            req.col_origin,
+            total_rows,
+            user_id=uid_str
+        )
 
     return {"task_id": task_id, "total_rows": total_rows}
 
@@ -1151,15 +1194,16 @@ async def run_compare(
     if req.sheet_a == req.sheet_b:
         raise HTTPException(status_code=400, detail="As sheets precisam ser diferentes")
 
-    await verificar_tarefas_ativas(db, uid_str, req.session_id)
-    task_id = await criar_compare_task(
-        db,
-        req.session_id,
-        req.sheet_a,
-        req.sheet_b,
-        req.col_key,
-        user_id=uid_str
-    )
+    # Contagem e criacao protegidas juntas contra submissoes simultaneas
+    async with vaga_de_tarefa(db, uid_str, req.session_id):
+        task_id = await criar_compare_task(
+            db,
+            req.session_id,
+            req.sheet_a,
+            req.sheet_b,
+            req.col_key,
+            user_id=uid_str
+        )
 
     return {"task_id": task_id}
 
@@ -1213,19 +1257,20 @@ async def run_crossval(
     if not req.join_keys:
         raise HTTPException(status_code=400, detail="Ao menos uma join_key deve ser especificada")
 
-    await verificar_tarefas_ativas(db, uid_str, req.session_id)
-    task_id = await criar_crossval_task(
-        db,
-        req.session_id,
-        req.sheet_a,
-        req.sheet_b,
-        req.join_keys,
-        req.score_col_a,
-        req.score_col_b,
-        req.margin_percentage,
-        req.higher_is_better,
-        req.classification_threshold,
-        user_id=uid_str
-    )
+    # Contagem e criacao protegidas juntas contra submissoes simultaneas
+    async with vaga_de_tarefa(db, uid_str, req.session_id):
+        task_id = await criar_crossval_task(
+            db,
+            req.session_id,
+            req.sheet_a,
+            req.sheet_b,
+            req.join_keys,
+            req.score_col_a,
+            req.score_col_b,
+            req.margin_percentage,
+            req.higher_is_better,
+            req.classification_threshold,
+            user_id=uid_str
+        )
 
     return {"task_id": task_id}

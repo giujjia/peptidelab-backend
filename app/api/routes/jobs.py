@@ -82,6 +82,11 @@ async def _travar_cota_do_usuario(db: AsyncSession, user_id: uuid.UUID) -> None:
         await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:uid))"), {"uid": str(user_id)})
 
 
+def _custo_de_entrada(tamanho: int) -> int:
+    """Entrada nova mais a reserva de saida que ela recebe enquanto o Job estiver ativo"""
+    return tamanho * (1 + settings.JOB_OUTPUT_RESERVE_FACTOR)
+
+
 def _erro_cota() -> HTTPException:
     mb = settings.USER_STORAGE_QUOTA // (1024 * 1024)
     return HTTPException(
@@ -170,6 +175,8 @@ async def create_job(
         lines = [l for l in input_text.strip().splitlines() if l.strip()]
         if len(lines) > 500:
             raise HTTPException(status_code=400, detail="Limite de 500 linhas excedido para entrada de texto.")
+        if usage + _custo_de_entrada(len(input_text.encode())) > settings.USER_STORAGE_QUOTA:
+            raise _erro_cota()
     
     file_url = None
     if input_mode == "file":
@@ -178,7 +185,7 @@ async def create_job(
         try:
             file_url = await save_upload_file(file, allowed_extensions=JOB_INPUT_EXTENSIONS)
             uploaded_size = os.path.getsize(file_url) if os.path.exists(file_url) else 0
-            if usage + uploaded_size > settings.USER_STORAGE_QUOTA:
+            if usage + _custo_de_entrada(uploaded_size) > settings.USER_STORAGE_QUOTA:
                 if os.path.exists(file_url):
                     os.remove(file_url)
                 raise _erro_cota()
