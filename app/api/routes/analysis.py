@@ -978,6 +978,15 @@ from app.models.async_task import AsyncTask
 from app.processors.esm_predictor import _TORCH_AVAILABLE
 from app.services.esm_service import criar_task, obter_status
 
+ESM_INDISPONIVEL = "ESM-1v predictions are not available on this server"
+
+
+@router.get("/capabilities")
+async def capabilities():
+    """Recursos opcionais instalados neste servidor, para a interface esconder o que nao existe"""
+    return {"esm": _TORCH_AVAILABLE}
+
+
 class EsmRunRequest(BaseModel):
     session_id: str
     sheet_name: str
@@ -997,10 +1006,7 @@ async def run_esm1v(
 ):
     """Inicia o calculo assincrono de score ESM-1v para as mutacoes da sheet"""
     if not _TORCH_AVAILABLE:
-        raise HTTPException(
-            status_code=503,
-            detail="ESM-1v nao disponivel: torch e fair-esm nao estao instalados"
-        )
+        raise HTTPException(status_code=503, detail=ESM_INDISPONIVEL)
 
     uid_str = str(user_id) if user_id else None
     session = obter_sessao(req.session_id, uid_str)

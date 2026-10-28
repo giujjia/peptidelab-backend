@@ -1,0 +1,4 @@
+# ESM-1v opcional: precisa de pelo menos 10 GB de memoria no worker
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch>=2.0.0
+fair-esm>=2.0.0

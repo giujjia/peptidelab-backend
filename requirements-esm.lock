@@ -1,0 +1,10 @@
+# Dependencias opcionais do ESM-1v; so entram na imagem com WITH_ESM=true
+--extra-index-url https://download.pytorch.org/whl/cpu
+fair-esm==2.0.0
+filelock==4.1.0
+fsspec==2026.9.0
+Jinja2==3.1.6
+mpmath==1.3.0
+networkx==3.4.2
+sympy==1.14.0
+torch==2.14.1+cpu

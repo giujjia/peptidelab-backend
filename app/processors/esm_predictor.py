@@ -1,16 +1,13 @@
+import importlib.util
 import threading
 import logging
 
 logger = logging.getLogger(__name__)
 
-try:
-    import torch
-    import torch.nn.functional as F
-    import esm as esm_lib
-    _TORCH_AVAILABLE = True
-except ImportError:
-    _TORCH_AVAILABLE = False
-    logger.warning("torch ou fair-esm nao instalados — ESM-1v indisponivel")
+# Disponibilidade conferida sem importar o torch; so o worker carrega a biblioteca ao usar o modelo
+_TORCH_AVAILABLE = all(importlib.util.find_spec(m) is not None for m in ("torch", "esm"))
+if not _TORCH_AVAILABLE:
+    logger.info("torch ou fair-esm nao instalados, ESM-1v indisponivel")
 
 MAX_SEQ_LEN = 1022
 VALID_AAS = set("ACDEFGHIKLMNPQRSTVWY")
@@ -31,12 +28,14 @@ class ESM1vPredictor:
     def __init__(self):
         if not _TORCH_AVAILABLE:
             raise RuntimeError("torch e fair-esm sao necessarios para o ESM-1v")
+        import torch
+        import esm as esm_lib
 
         # TODO PROD: forcar 'cuda' se GPU disponivel no servidor
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         logger.info(f"Carregando ESM-1v no device: {self.device}")
 
-        # download dos pesos na primeira execucao (~1.5GB, fica em cache)
+        # Pesos de 7,8 GB baixados na primeira execucao para TORCH_HOME; a carga passa de 9 GB de RAM
         self.model, self.alphabet = esm_lib.pretrained.esm1v_t33_650M_UR90S_1()
         self.model = self.model.to(self.device)
         self.model.eval()
@@ -87,6 +86,9 @@ class ESM1vPredictor:
         seq_list = list(sequence)
         seq_list[position - 1] = "<mask>"
         masked = "".join(seq_list)
+
+        import torch
+        import torch.nn.functional as F
 
         _, _, tokens = self.batch_converter([("mutacao", masked)])
         tokens = tokens.to(self.device)
