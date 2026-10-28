@@ -61,10 +61,13 @@ class SessionStore:
         info = self.obter_mapeamento()["original_to_safe"].get(original_name.lower())
         return info.get("version", 0) if info else None
 
-    def escrever_aba(self, original_name: str, df: pd.DataFrame, versao_esperada: Optional[int] = None) -> int:
+    def escrever_aba(
+        self, original_name: str, df: pd.DataFrame, versao_esperada: Optional[int] = None, somente_nova: bool = False
+    ) -> int:
         """Grava a aba inteira e devolve a nova versao
 
         Com versao_esperada a gravacao so acontece se a aba ainda estiver nela.
+        Com somente_nova so acontece se a aba ainda nao existir.
         Tabela e mapeamento trocam na mesma transacao
         """
         chave = original_name.lower()
@@ -82,6 +85,8 @@ class SessionStore:
                 mapeamento = self._mapeamento_em(cursor)
                 atual = mapeamento["original_to_safe"].get(chave)
                 versao_atual = atual.get("version", 0) if atual else None
+                if somente_nova and atual:
+                    raise SheetVersionConflict(f"Aba '{original_name}' ja existe")
                 if versao_esperada is not None and versao_esperada != versao_atual:
                     raise SheetVersionConflict(
                         f"Aba '{original_name}' mudou durante a operacao (versao {versao_atual}, esperada {versao_esperada})"

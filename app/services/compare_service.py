@@ -141,13 +141,7 @@ def run_compare(
         )
 
         nome_base = f"intersect_{sheet_a}_{sheet_b}"
-        nome_aba = nome_base
-        contador = 1
-        while nome_aba in session.sheets:
-            nome_aba = f"{nome_base}_{contador}"
-            contador += 1
-
-        session.sheets[nome_aba] = df_resultado
+        nome_aba = session.sheets.criar_aba_livre(nome_base, df_resultado)
 
         _atualizar(task_id, status="done", nova_aba=nome_aba)
         logger.info(f"Compare task {task_id} concluida — {len(df_resultado)} linhas na intersecao")
@@ -406,13 +400,7 @@ def run_cross_validate(
                         df_filtrado["SNP_ID_Mapped"] = df_filtrado[seq_col_res].map(mapping_snp)
 
         nome_base = f"crossval_{sheet_b}"
-        nome_aba = nome_base
-        contador = 1
-        while nome_aba in session.sheets:
-            nome_aba = f"{nome_base}_{contador}"
-            contador += 1
-
-        session.sheets[nome_aba] = df_filtrado
+        nome_aba = session.sheets.criar_aba_livre(nome_base, df_filtrado)
 
         _atualizar(task_id, status="done", nova_aba=nome_aba)
         logger.info(f"CrossVal task {task_id} concluida — {len(df_filtrado)} linhas validadas")

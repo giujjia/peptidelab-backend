@@ -46,6 +46,24 @@ class DiskSheetsCache(collections.abc.MutableMapping):
             versao = self.store.escrever_aba(key, value, versao_esperada=self._versoes_lidas.get(key.lower()))
         self._versoes_lidas[key.lower()] = versao
 
+    def criar_aba_livre(self, nome_base: str, value: pd.DataFrame) -> str:
+        """Grava value numa aba nova, com nome_base ou o primeiro sufixo livre, e devolve o nome"""
+        from app.services.session_store import SheetVersionConflict
+        from app.services.task_attempt import posse_exclusiva
+        nome, contador = nome_base, 1
+        while True:
+            if nome not in self:
+                try:
+                    with posse_exclusiva():
+                        versao = self.store.escrever_aba(nome, value, somente_nova=True)
+                    self._versoes_lidas[nome.lower()] = versao
+                    return nome
+                except SheetVersionConflict:
+                    # Outra tarefa criou a aba com este nome depois da checagem
+                    pass
+            nome = f"{nome_base}_{contador}"
+            contador += 1
+
     def versao_lida(self, key: str) -> Optional[int]:
         return self._versoes_lidas.get(key.lower())
 

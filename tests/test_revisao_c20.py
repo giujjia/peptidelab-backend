@@ -93,3 +93,21 @@ class TestExclusaoDeSessaoComTarefa:
 
         assert asyncio.run(executar()) == {"success": True}
         assert not analysis_session.sessao_existe(sid)
+
+
+class TestNomeDaAbaNova:
+    """Q10"""
+
+    def test_nome_ocupado_depois_da_checagem_nao_e_sobrescrito(self, sessoes):
+        s = analysis_session.criar_sessao({"intersect_a_b": pd.DataFrame({"v": ["primeira"]})})
+        # Simula a checagem feita antes da outra comparacao gravar
+        with mock.patch.object(analysis_session.DiskSheetsCache, "__contains__", lambda self, k: False):
+            nome = s.sheets.criar_aba_livre("intersect_a_b", pd.DataFrame({"v": ["segunda"]}))
+        assert nome == "intersect_a_b_1"
+        relida = analysis_session.obter_sessao(s.session_id)
+        assert relida.sheets["intersect_a_b"]["v"].tolist() == ["primeira"]
+        assert relida.sheets["intersect_a_b_1"]["v"].tolist() == ["segunda"]
+
+    def test_nome_livre_e_usado_direto(self, sessoes):
+        s = analysis_session.criar_sessao({"a": pd.DataFrame({"v": [1]})})
+        assert s.sheets.criar_aba_livre("crossval_a", pd.DataFrame({"v": [2]})) == "crossval_a"
