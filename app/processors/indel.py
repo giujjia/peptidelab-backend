@@ -1,6 +1,7 @@
 import re
 import logging
 from app.processors.utils import (
+    MOTIVO_FORMATO, linha_ignoravel,
     amino_hash, codigo_aminoacido, parse_hgvs_input_line, write_fasta, write_relation_header,
     write_relation_row
 )
@@ -136,6 +137,8 @@ def process_indel(
         for lin in DBSNP:
             parsed = _parse_indel_line(lin)
             if not parsed:
+                if not linha_ignoravel(lin):
+                    resumo["rejeitadas"].append((lin.strip(), MOTIVO_FORMATO))
                 continue
 
             np, snp_id, ref, pos1, var, alt, indel, tipo, extra_aas = parsed

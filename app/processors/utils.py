@@ -33,6 +33,16 @@ def codigo_aminoacido(aa: str):
     return codigo.upper() if codigo else None
 
 
+# Motivo padrao para linha que nao segue a sintaxe aceita pelo processador
+MOTIVO_FORMATO = "linha fora do formato esperado"
+
+
+def linha_ignoravel(lin: str) -> bool:
+    """Linha vazia ou comentario nao conta como aceita nem rejeitada"""
+    texto = lin.strip()
+    return not texto or texto.startswith("#")
+
+
 def write_fasta(f, header: str, sequence: str) -> None:
     f.write(f">{_campo(header)}\n{sequence.upper()}\n")
 

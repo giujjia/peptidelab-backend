@@ -1,6 +1,7 @@
 import re
 import logging
 from app.processors.utils import (
+    MOTIVO_FORMATO, linha_ignoravel,
     CODON_TABLE, parse_hgvs_input_line, write_fasta,
     load_transcripts_versioned, load_nm_cds_versioned, resolve_transcript
 )
@@ -124,6 +125,8 @@ def process_frameshift(
         for raw in src:
             acc, hgvs, rs_id = parse_hgvs_input_line(raw)
             if not acc or not hgvs:
+                if not linha_ignoravel(raw):
+                    resumo["rejeitadas"].append((raw.strip(), MOTIVO_FORMATO))
                 continue
             linha = raw.strip()
 

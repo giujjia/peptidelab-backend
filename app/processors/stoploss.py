@@ -1,6 +1,7 @@
 import re
 import logging
 from app.processors.utils import (
+    MOTIVO_FORMATO, linha_ignoravel,
     CODON_TABLE, parse_hgvs_input_line, write_fasta, write_relation_header, write_relation_row,
     load_transcripts_versioned, load_nm_cds_versioned, resolve_transcript
 )
@@ -101,11 +102,14 @@ def process_stoploss(
         for raw in src:
             acc, hgvs, rs_id = parse_hgvs_input_line(raw)
             if not acc or not hgvs:
+                if not linha_ignoravel(raw):
+                    resumo["rejeitadas"].append((raw.strip(), MOTIVO_FORMATO))
                 continue
 
             linha = raw.strip()
             parsed = _parse_snp_hgvs(hgvs)
             if parsed is None:
+                resumo["rejeitadas"].append((linha, "variante fora do formato c.<pos><ref>><alt>"))
                 continue
             cds_pos, ref, alt = parsed
 
@@ -125,29 +129,31 @@ def process_stoploss(
                 continue
             orf = cds_start - 1
             abs_pos = cds_start + cds_pos - 2
-            resumo["aceitas"] += 1
 
+            # Linha so conta como aceita depois de gerar o peptideo
             mutated = _apply_snp(nucleotides, abs_pos, ref, alt)
             if mutated is None:
+                resumo["rejeitadas"].append((linha, "base declarada diverge da referencia"))
                 continue
 
             # verifica se o stop codon foi realmente destruido
             stop_codon = mutated[cds_end - 3:cds_end].upper()
-            if stop_codon in STOP_CODONS:
-                continue
-
             new_aa = CODON_TABLE.get(stop_codon, "X")
-            if new_aa == "STOP":
+            if stop_codon in STOP_CODONS or new_aa == "STOP":
+                resumo["rejeitadas"].append((linha, "variante nao remove o codon de parada"))
                 continue
 
             stop_pos = (cds_end - cds_start + 1) // 3
             protein = _translate_readthrough(mutated, orf, stop_pos, new_aa)
             if not protein:
+                resumo["rejeitadas"].append((linha, "sem extensao traduzida apos o codon de parada"))
                 continue
 
             site_pos, pep, pep_abs = _find_tryptic(protein, stop_pos)
             if pep is None:
+                resumo["rejeitadas"].append((linha, "sem peptideo triptico na extensao"))
                 continue
+            resumo["aceitas"] += 1
 
             ref_protein = _translate_reference(nucleotides, orf)
             ref_sub = ref_protein[site_pos:site_pos + (stop_pos - site_pos) - 1]
