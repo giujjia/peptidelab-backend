@@ -183,6 +183,8 @@ async def create_job(
     if input_mode == "file":
         if not file:
             raise HTTPException(status_code=400, detail="File is required when input_mode is 'file'")
+        # O Job le so o arquivo, e o texto junto ficaria guardado fora da cota
+        input_text = None
         try:
             file_url = await save_upload_file(file, allowed_extensions=JOB_INPUT_EXTENSIONS)
             uploaded_size = os.path.getsize(file_url) if os.path.exists(file_url) else 0

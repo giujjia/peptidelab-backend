@@ -111,3 +111,90 @@ class TestNomeDaAbaNova:
     def test_nome_livre_e_usado_direto(self, sessoes):
         s = analysis_session.criar_sessao({"a": pd.DataFrame({"v": [1]})})
         assert s.sheets.criar_aba_livre("crossval_a", pd.DataFrame({"v": [2]})) == "crossval_a"
+
+
+class TestTextoJuntoDoArquivo:
+    """Q01"""
+
+    def test_texto_e_descartado_no_modo_arquivo(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("TEST_STORAGE_PATH", str(tmp_path))
+        monkeypatch.setattr(settings, "USER_STORAGE_QUOTA", 10_000)
+        uid = uuid.uuid4()
+
+        async def executar():
+            async with AsyncSessionLocal() as db:
+                resp = await jobs.create_job(mutation_type=MutationType.missense, input_mode="file",
+                                             input_text="x" * 1000, file=_upload(b"NP_1:p.A1V\n"),
+                                             user_id=uid, db=db)
+                job = await db.get(Job, resp.id)
+                return job.input_text, await jobs.get_user_storage_usage(uid, db)
+
+        texto, uso = asyncio.run(executar())
+        assert texto is None
+        assert uso < 1000
+
+
+class TestVolumeDaSessaoNaImportacao:
+    """Q07"""
+
+    def test_importacao_que_passa_do_limite_da_sessao_e_recusada(self, sessoes, monkeypatch):
+        monkeypatch.setattr(settings, "ANALYSIS_MAX_ROWS", 5)
+        s = analysis_session.criar_sessao({"a": pd.DataFrame({"p": ["x"] * 4})})
+        resp = TestClient(app).post(
+            "/api/v1/analysis/import-files",
+            data={"session_id": s.session_id},
+            files={"files": ("b.csv", b"p\ny\nz\n", "text/csv")},
+        )
+        assert resp.status_code == 413
+        assert list(analysis_session.obter_sessao(s.session_id).sheets.keys()) == ["a"]
+
+    def test_importacao_dentro_do_limite_continua_aceita(self, sessoes, monkeypatch):
+        monkeypatch.setattr(settings, "ANALYSIS_MAX_ROWS", 5)
+        s = analysis_session.criar_sessao({"a": pd.DataFrame({"p": ["x"] * 3})})
+        resp = TestClient(app).post(
+            "/api/v1/analysis/import-files",
+            data={"session_id": s.session_id},
+            files={"files": ("b.csv", b"p\ny\nz\n", "text/csv")},
+        )
+        assert resp.status_code == 200
+
+
+class TestJobComIdInvalido:
+    """Q04"""
+
+    def test_id_que_nao_e_uuid_vira_nao_encontrado(self):
+        async def executar():
+            async with AsyncSessionLocal() as db:
+                return await JobLifecycleService.delete_user_job(db, "not-a-uuid", uuid.uuid4())
+
+        sucesso, msg, _ = asyncio.run(executar())
+        assert not sucesso
+        assert "não encontrado" in msg
+
+
+class TestUploadInterrompido:
+    """Q03"""
+
+    def test_falha_no_meio_nao_deixa_arquivo_parcial(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("TEST_STORAGE_PATH", str(tmp_path))
+        leituras = iter([b"NP_1:p.A1V\nNP", OSError("conexao caiu")])
+
+        async def ler(_tamanho):
+            item = next(leituras)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        upload = _upload(b"")
+        monkeypatch.setattr(upload, "read", ler)
+        with pytest.raises(OSError):
+            asyncio.run(storage.save_upload_file(upload))
+        pasta = tmp_path / "uploads" / "jobs"
+        assert list(pasta.iterdir()) == []
+
+    def test_arquivo_acima_do_limite_continua_recusado(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("TEST_STORAGE_PATH", str(tmp_path))
+        monkeypatch.setattr(storage, "MAX_FILE_SIZE", 10)
+        with pytest.raises(ValueError, match="10MB"):
+            asyncio.run(storage.save_upload_file(_upload(b"x" * 20)))
+        assert list((tmp_path / "uploads" / "jobs").iterdir()) == []

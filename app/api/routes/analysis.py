@@ -385,7 +385,8 @@ async def import_files_to_session(
 
         if not new_sheets:
             raise HTTPException(status_code=400, detail="Nenhuma sheet valida encontrada nos arquivos")
-        validar_volume(new_sheets)
+        # O limite vale para a sessao inteira, nao so para esta importacao
+        validar_volume({**{name: session.sheets[name] for name in session.sheets.keys()}, **new_sheets})
 
         # Salva as novas sheets na sessao existente
         for name, df in new_sheets.items():

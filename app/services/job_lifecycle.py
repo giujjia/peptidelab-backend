@@ -28,7 +28,10 @@ class JobLifecycleService:
         condicional, para o worker nao reivindica-lo; os demais so saem depois dos arquivos
         """
         if isinstance(job_id, str):
-            job_id = uuid.UUID(job_id)
+            try:
+                job_id = uuid.UUID(job_id)
+            except ValueError:
+                return False, "Job não encontrado ou acesso não autorizado", JobDeletionResult()
 
         result = await db.execute(
             select(Job).where(Job.id == job_id, Job.user_id == user_id)

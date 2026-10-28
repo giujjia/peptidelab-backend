@@ -36,18 +36,17 @@ async def save_upload_file(upload_file: UploadFile, category: str = "jobs", allo
     file_path = os.path.join(category_path, unique_filename)
 
     total_size = 0
-    over_limit = False
-    async with aiofiles.open(file_path, "wb") as out_file:
-        while content := await upload_file.read(1024 * 1024):
-            total_size += len(content)
-            if total_size > MAX_FILE_SIZE:
-                over_limit = True
-                break
-            await out_file.write(content)
-
-    if over_limit:
+    try:
+        async with aiofiles.open(file_path, "wb") as out_file:
+            while content := await upload_file.read(1024 * 1024):
+                total_size += len(content)
+                if total_size > MAX_FILE_SIZE:
+                    raise ValueError("Arquivo excede o limite maximo de 10MB")
+                await out_file.write(content)
+    except BaseException:
+        # Falha no meio da copia nao deixa arquivo parcial
         if os.path.exists(file_path):
             os.remove(file_path)
-        raise ValueError("Arquivo excede o limite maximo de 10MB")
+        raise
 
     return file_path
