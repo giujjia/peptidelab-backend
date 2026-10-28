@@ -411,6 +411,9 @@ def run_esm_analysis(
     # Diagnostico por linha so quando alguma linha foi rejeitada
     if any(notas):
         df["Esm1vNote"] = notas
+    else:
+        # Nota de execucao anterior nao vale para os escores novos
+        df = df.drop(columns=["Esm1vNote"], errors="ignore")
     session.sheets[sheet_name] = df
 
     if not _registrar_metricas_finais(task_id, status="done", progress=total):

@@ -198,3 +198,50 @@ class TestUploadInterrompido:
         with pytest.raises(ValueError, match="10MB"):
             asyncio.run(storage.save_upload_file(_upload(b"x" * 20)))
         assert list((tmp_path / "uploads" / "jobs").iterdir()) == []
+
+
+class TestResumoCompleto:
+    """Q05"""
+
+    def test_arquivo_guarda_todas_as_rejeicoes_e_a_tela_recebe_o_inicio(self, tmp_path):
+        job = SimpleNamespace(id=uuid.uuid4(), output_fasta_path=str(tmp_path / "j_output.fasta"))
+        rejeitadas = [(f"linha {i}", "fora do formato") for i in range(250)]
+        gravar_resumo(str(tmp_path / "j_summary.json"), {"aceitas": 1, "rejeitadas": rejeitadas})
+
+        with open(tmp_path / "j_summary.json") as f:
+            no_zip = json.load(f)
+        assert no_zip["rejected"] == len(no_zip["rejected_lines"]) == 250
+
+        na_tela = ler_resumo(job)
+        assert na_tela["rejected"] == 250
+        assert len(na_tela["rejected_lines"]) == 200
+
+
+class TestNomesDeAbaNoExcel:
+    """Q08 e Q08b"""
+
+    def _baixar(self, sid):
+        resp = TestClient(app).get(f"/api/v1/analysis/download/{sid}")
+        assert resp.status_code == 200
+        return openpyxl.load_workbook(io.BytesIO(resp.content))
+
+    def test_dois_pontos_no_nome_nao_quebra_a_exportacao(self, sessoes):
+        s = analysis_session.criar_sessao({"relatorio:2026_data": pd.DataFrame({"v": [1]})})
+        assert self._baixar(s.session_id).sheetnames == ["relatorio_2026_data"]
+
+    def test_nomes_longos_com_mesmo_prefixo_viram_abas_separadas(self, sessoes):
+        prefixo = "experimento_proteomico_amostra_replicata"
+        s = analysis_session.criar_sessao({
+            f"{prefixo}_a": pd.DataFrame({"v": ["a"]}),
+            f"{prefixo}_b": pd.DataFrame({"v": ["b", "b"]}),
+        })
+        livro = self._baixar(s.session_id)
+        assert len(livro.sheetnames) == 2
+        assert all(len(n) <= 31 for n in livro.sheetnames)
+        assert sorted(livro[n].max_row for n in livro.sheetnames) == [2, 3]
+
+    def test_nome_unico_sem_diferenciar_caixa(self):
+        usados = set()
+        assert analysis._nome_aba_excel("Dados", usados) == "Dados"
+        assert analysis._nome_aba_excel("dados", usados) == "dados_1"
+        assert analysis._nome_aba_excel("History", usados) == "History_"

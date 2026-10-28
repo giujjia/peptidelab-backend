@@ -211,6 +211,23 @@ def _textos_como_texto(planilha) -> None:
                 celula.data_type = "s"
 
 
+_CARACTERES_PROIBIDOS_EXCEL = regex.compile(r"[:\\/?*\[\]]")
+
+
+def _nome_aba_excel(nome: str, usados: set) -> str:
+    """Nome aceito pelo Excel (sem : \\ / ? * [ ], ate 31 caracteres) e unico sem diferenciar caixa"""
+    base = _CARACTERES_PROIBIDOS_EXCEL.sub("_", nome).strip("'") or "sheet"
+    if base.lower() == "history":
+        base = f"{base}_"
+    candidato, contador = base[:31], 1
+    while candidato.lower() in usados:
+        sufixo = f"_{contador}"
+        candidato = base[:31 - len(sufixo)] + sufixo
+        contador += 1
+    usados.add(candidato.lower())
+    return candidato
+
+
 @router.get("/download/{session_id}")
 async def download_excel(
     session_id: str,
@@ -224,6 +241,7 @@ async def download_excel(
         raise HTTPException(status_code=404, detail="Sessao nao encontrada")
 
     output = io.BytesIO()
+    usados = set()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         for sheet_name in session.sheets.keys():
             df = session.sheets[sheet_name]
@@ -238,8 +256,9 @@ async def download_excel(
                 ).any(axis=1)
                 df_export = df_export[mask]
 
-            df_export.to_excel(writer, sheet_name=sheet_name[:31], index=False)
-            _textos_como_texto(writer.sheets[sheet_name[:31]])
+            nome_excel = _nome_aba_excel(sheet_name, usados)
+            df_export.to_excel(writer, sheet_name=nome_excel, index=False)
+            _textos_como_texto(writer.sheets[nome_excel])
 
     output.seek(0)
     return StreamingResponse(

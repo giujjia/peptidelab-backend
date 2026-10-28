@@ -9,7 +9,7 @@ from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
-# Quantidade de linhas detalhadas guardadas; o total continua exato
+# Linhas detalhadas enviadas a tela; o arquivo do ZIP guarda todas
 MAX_DETALHES = 200
 
 
@@ -29,7 +29,7 @@ def caminho_resumo(job) -> Optional[str]:
 
 
 def _itens(pares) -> list:
-    return [{"line": linha, "reason": motivo} for linha, motivo in list(pares)[:MAX_DETALHES]]
+    return [{"line": linha, "reason": motivo} for linha, motivo in pares]
 
 
 def montar_resumo(resumo: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -65,7 +65,12 @@ def ler_resumo(job) -> Optional[Dict[str, Any]]:
         return None
     try:
         with open(caminho) as f:
-            return json.load(f)
+            resumo = json.load(f)
     except (OSError, ValueError) as e:
         logger.warning(f"Resumo do Job {job.id} ilegivel: {e}")
         return None
+    # A resposta leva so o inicio das listas; os totais continuam exatos
+    for chave in ("rejected_lines", "replaced_lines"):
+        if isinstance(resumo.get(chave), list):
+            resumo[chave] = resumo[chave][:MAX_DETALHES]
+    return resumo
