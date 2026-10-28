@@ -183,10 +183,16 @@ def _executar_async_task(task_id: str, attempt):
                 payload_data = json.loads(task.payload)
             except Exception as e:
                 logger.error(f"Erro ao parsear payload da task {task_id}: {e}")
-                task.status = "error"
-                task.error = f"Erro no payload: {e}"
-                task.finished_at = datetime.now(timezone.utc)
+                # Mesma gravacao condicional do resto do runner: tentativa antiga nao encerra a atual
+                dona = AsyncTask.id == task_id
+                if attempt is not None:
+                    dona = and_(dona, AsyncTask.attempts == attempt, AsyncTask.status == "running")
+                res = db.execute(update(AsyncTask).where(dona).values(
+                    status="error", error=f"Erro no payload: {e}", finished_at=datetime.now(timezone.utc)
+                ))
                 db.commit()
+                if res.rowcount != 1:
+                    logger.warning(f"AsyncTask {task_id}: erro de payload da tentativa {attempt} descartado, posse perdida")
                 return
 
     # Sessao fica retida durante a execucao e por 24 h depois do fim

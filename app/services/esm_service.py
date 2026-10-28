@@ -18,9 +18,9 @@ from app.services.email_service import (
 logger = logging.getLogger(__name__)
 
 
-def _atualizar(task_id: str, **kwargs):
-    """Atualiza a task com a sessao deste modulo"""
-    atualizar_task(task_id, session_factory=SyncSessionLocal, **kwargs)
+def _atualizar(task_id: str, **kwargs) -> bool:
+    """Atualiza a task com a sessao deste modulo; devolve True se a linha mudou"""
+    return atualizar_task(task_id, session_factory=SyncSessionLocal, **kwargs)
 
 async def criar_task(
     db: AsyncSession,
@@ -85,8 +85,11 @@ def _registrar_metricas_finais(
     status: str,
     progress: Optional[int] = None,
     error: Optional[str] = None
-):
-    """Registra timestamps e métricas de fila e execução em result_metadata e atualiza status final"""
+) -> bool:
+    """Registra metricas em result_metadata e grava o status final
+
+    Devolve True so quando o status foi gravado; task cancelada ou tentativa obsoleta nao notificam
+    """
     now_utc = datetime.now(timezone.utc)
 
     def _norm(dt):
@@ -124,7 +127,7 @@ def _registrar_metricas_finais(
         kwargs["progress"] = progress
     if error is not None:
         kwargs["error"] = error
-    _atualizar(task_id, **kwargs)
+    return bool(_atualizar(task_id, **kwargs))
 
 # Notificacao fica registrada em result_metadata e e retomada pela manutencao do worker
 NOTIF_MAX_TENTATIVAS = 5
@@ -324,8 +327,8 @@ def run_esm_analysis(
     session = obter_sessao(session_id, user_id=user_id)
     if not session:
         err_msg = "Sessao expirada ou nao encontrada"
-        _registrar_metricas_finais(task_id, status="error", error=err_msg)
-        if notify_email and user_email:
+        gravado = _registrar_metricas_finais(task_id, status="error", error=err_msg)
+        if gravado and notify_email and user_email:
             despachar_notificacao_task(
                 task_id=task_id, tipo="error", sheet_name=sheet_name,
                 destinatario=user_email, job_id=job_id
@@ -335,8 +338,8 @@ def run_esm_analysis(
     df = session.sheets.get(sheet_name)
     if df is None:
         err_msg = f"Sheet '{sheet_name}' nao encontrada"
-        _registrar_metricas_finais(task_id, status="error", error=err_msg)
-        if notify_email and user_email:
+        gravado = _registrar_metricas_finais(task_id, status="error", error=err_msg)
+        if gravado and notify_email and user_email:
             despachar_notificacao_task(
                 task_id=task_id, tipo="error", sheet_name=sheet_name,
                 destinatario=user_email, job_id=job_id
@@ -352,8 +355,8 @@ def run_esm_analysis(
     except Exception as e:
         logger.error(f"Erro ao carregar modelo ESM-1v: {e}", exc_info=True)
         err_msg = f"Erro ao carregar modelo ESM-1v: {e}"
-        _registrar_metricas_finais(task_id, status="error", error=err_msg)
-        if notify_email and user_email:
+        gravado = _registrar_metricas_finais(task_id, status="error", error=err_msg)
+        if gravado and notify_email and user_email:
             despachar_notificacao_task(
                 task_id=task_id, tipo="error", sheet_name=sheet_name,
                 destinatario=user_email, job_id=job_id
@@ -410,7 +413,10 @@ def run_esm_analysis(
         df["Esm1vNote"] = notas
     session.sheets[sheet_name] = df
 
-    _registrar_metricas_finais(task_id, status="done", progress=total)
+    if not _registrar_metricas_finais(task_id, status="done", progress=total):
+        # Cancelada ou sem posse entre a gravacao da aba e o done; o e-mail de conclusao nao sai
+        logger.info(f"ESM-1v task {task_id}: status done nao gravado, notificacao suprimida")
+        return
     logger.info(f"ESM-1v task {task_id} concluida — {total} linhas processadas")
 
     # 4. Disparo seguro e isolado de e-mail (falhas no provedor não alteram status 'done' nem afetam os dados)
