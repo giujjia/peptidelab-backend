@@ -1,3 +1,12 @@
+# Backend do PeptideLab para o Dokploy (tipo Compose); o frontend sobe a parte, como Application
+# Limites de memoria impedem que um servico derrube o servidor compartilhado
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   api:
     build:
@@ -5,15 +14,18 @@ services:
       dockerfile: Dockerfile
     restart: always
     ports:
-      - "8000:8000"
+      # Porta que o Nginx externo usa para /api
+      - "${API_PORT:-8001}:8000"
     volumes:
-      - ./storage:/app/storage
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
+      - storage:/app/storage
+    command: sh -c "uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${API_WORKERS:-2}"
     env_file:
       - .env
     environment:
       # Producao nao depende do valor deixado no .env
       ENVIRONMENT: production
+    mem_limit: 3g
+    logging: *logging
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
       interval: 30s
@@ -34,6 +46,8 @@ services:
       POSTGRES_DB: ${POSTGRES_DB}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    mem_limit: 1g
+    logging: *logging
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 2s
@@ -48,13 +62,41 @@ services:
       dockerfile: Dockerfile
     restart: always
     volumes:
-      - ./storage:/app/storage
-      - esm_cache:/app/.cache/torch
+      - storage:/app/storage
     command: python app/worker/run_worker.py
     env_file:
       - .env
     environment:
       ENVIRONMENT: production
+    mem_limit: 2g
+    logging: *logging
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - peptidelab-network
+
+  # Copia diaria do banco, guardada por 7 dias; protege contra exclusao acidental, nao contra perda do disco
+  backup:
+    image: postgres:15-alpine
+    restart: always
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB}
+    volumes:
+      - backups:/backups
+    entrypoint:
+      - sh
+      - -c
+      - |
+        while true; do
+          pg_dump -Fc -f /backups/peptidelab-$$(date +%F).dump && find /backups -name '*.dump' -mtime +7 -delete
+          sleep 86400
+        done
+    mem_limit: 256m
+    logging: *logging
     depends_on:
       db:
         condition: service_healthy
@@ -66,5 +108,7 @@ networks:
     driver: bridge
 
 volumes:
-  esm_cache:
+  # Referencias cientificas (data/) e arquivos dos usuarios; sobrevive a redeploys
+  storage:
   postgres_data:
+  backups:
