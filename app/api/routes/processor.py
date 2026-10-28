@@ -15,6 +15,7 @@ from app.processors.indel import process_indel
 from app.processors.frameshift import process_frameshift
 from app.processors.stoploss import process_stoploss
 from app.processors import dispatch
+from app.core.references import publicacao_em_andamento
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +118,8 @@ async def run_ephemeral_example(
     if mutation_type not in EXAMPLE_MAP or EXAMPLE_MAP[mutation_type]["type"] is None:
         raise HTTPException(status_code=400, detail=f"Exemplo '{mutation_type}' não suporta execução direta.")
 
+    if publicacao_em_andamento():
+        raise HTTPException(status_code=503, detail="Reference data is being updated. Try again in a minute.")
     meta = EXAMPLE_MAP[mutation_type]
     file_path = os.path.join(EXAMPLES_DIR, meta["file"])
     if not os.path.exists(file_path):

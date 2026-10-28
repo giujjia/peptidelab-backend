@@ -24,6 +24,7 @@ from app.schemas.job import JobResponse, JobCreate, MutationType
 from app.services.storage import save_upload_file
 from app.services.job_summary import caminho_resumo, ler_resumo
 from app.processors import dispatch
+from app.core.references import publicacao_em_andamento
 from app.core.rate_limiter import rate_limiter
 from app.core.config import settings
 import os
@@ -369,6 +370,8 @@ async def guest_analysis(
 ):
     if input_mode not in ("text", "file"):
         raise HTTPException(status_code=400, detail="Invalid input_mode")
+    if publicacao_em_andamento():
+        raise HTTPException(status_code=503, detail="Reference data is being updated. Try again in a minute.")
 
     # 1. Validação de limites
     content = b""

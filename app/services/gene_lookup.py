@@ -6,6 +6,8 @@ import pandas as pd
 from typing import Optional, Dict
 from concurrent.futures import ThreadPoolExecutor
 
+from app.core.references import publicacao_em_andamento
+
 logger = logging.getLogger(__name__)
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -25,6 +27,8 @@ class GeneReferenceUnavailable(Exception):
 def _validar_cache() -> None:
     # Cache vale apenas para a versao atual do arquivo de referencia
     global _cache_assinatura
+    if publicacao_em_andamento(os.path.dirname(DB_PATH)):
+        raise GeneReferenceUnavailable("Referencia de genes em atualizacao")
     if not os.path.exists(DB_PATH):
         raise GeneReferenceUnavailable(f"Referencia de genes nao encontrada em {DB_PATH}")
     st = os.stat(DB_PATH)

@@ -15,7 +15,7 @@ import sqlite3
 import sys
 from datetime import datetime, timezone
 
-from app.core.references import REFERENCE_DIR, REFERENCE_FILES, MANIFEST_FILE, reference_path
+from app.core.references import REFERENCE_DIR, REFERENCE_FILES, MANIFEST_FILE, PUBLISHING_FLAG, reference_path
 from app.scripts.builders import build_refseq_proteins
 from app.scripts.builders import build_refseq_rna
 from app.scripts.builders import build_nm_np_and_cds
@@ -166,9 +166,39 @@ def publicar(staging: str, release: str, contagens: dict) -> None:
             except OSError:
                 shutil.copy2(atual, os.path.join(PREVIOUS_DIR, arquivo))
 
-    # Manifesto por ultimo: so descreve o conjunto depois que todos os arquivos foram trocados
-    for arquivo in list(REFERENCE_FILES.values()) + [MANIFEST_FILE]:
-        os.replace(os.path.join(staging, arquivo), os.path.join(REFERENCE_DIR, arquivo))
+    # Consumidores pausados durante a troca; manifesto por ultimo, so depois de todos os arquivos
+    marca = os.path.join(REFERENCE_DIR, PUBLISHING_FLAG)
+    with open(marca, "w") as f:
+        f.write(release)
+    trocados = []
+    try:
+        for arquivo in list(REFERENCE_FILES.values()) + [MANIFEST_FILE]:
+            os.replace(os.path.join(staging, arquivo), os.path.join(REFERENCE_DIR, arquivo))
+            trocados.append(arquivo)
+    except Exception:
+        _restaurar_anteriores(trocados)
+        raise
+    finally:
+        try:
+            os.remove(marca)
+        except OSError:
+            pass
+
+
+def _restaurar_anteriores(trocados: list) -> None:
+    """Desfaz as trocas ja feitas a partir de .previous; arquivo novo sem anterior e removido"""
+    for arquivo in reversed(trocados):
+        publicado = os.path.join(REFERENCE_DIR, arquivo)
+        anterior = os.path.join(PREVIOUS_DIR, arquivo)
+        try:
+            if os.path.exists(anterior):
+                shutil.copy2(anterior, publicado + ".restore")
+                os.replace(publicado + ".restore", publicado)
+            elif os.path.exists(publicado):
+                os.remove(publicado)
+            logging.warning("Publicacao desfeita para %s", arquivo)
+        except OSError as e:
+            logging.error("Nao foi possivel restaurar %s: %s", arquivo, e)
 
 
 def main(force: bool = False) -> int:

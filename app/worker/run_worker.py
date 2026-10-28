@@ -12,6 +12,7 @@ from sqlalchemy import update
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
 from app.core.config import settings
+from app.core.references import publicacao_em_andamento
 from app.core.sync_database import SyncSessionLocal
 from app.models.job import Job, JobStatus
 from app.models.async_task import AsyncTask
@@ -238,6 +239,11 @@ def run_worker():
         
         if len(active_tasks) >= concurrency:
             time.sleep(0.5)
+            continue
+
+        # Referencias sendo trocadas: nada novo comeca ate o conjunto ficar consistente
+        if publicacao_em_andamento():
+            time.sleep(1.0)
             continue
             
         # Alterna a preferencia entre Jobs e AsyncTasks para nenhuma fila esperar indefinidamente
