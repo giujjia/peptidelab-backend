@@ -66,12 +66,14 @@ def run_job_by_id(job_id, attempt=None):
     status = None
 
     temp_input_file = None
+    base_storage = os.environ.get("TEST_STORAGE_PATH", "/app/storage")
     try:
-        base_storage = os.environ.get("TEST_STORAGE_PATH", "/app/storage")
         
         # resolve arquivo de input
+        # Cada tentativa usa arquivos proprios; so os da dona do Job sao publicados no banco
+        prefixo = f"{job_id}_a{attempt}" if attempt is not None else str(job_id)
         if input_mode == "text" and input_text:
-            temp_input_file = os.path.join(base_storage, "uploads", f"{job_id}_input.txt")
+            temp_input_file = os.path.join(base_storage, "uploads", f"{prefixo}_input.txt")
             os.makedirs(os.path.dirname(temp_input_file), exist_ok=True)
             with open(temp_input_file, "w") as f:
                 f.write(input_text)
@@ -82,7 +84,7 @@ def run_job_by_id(job_id, attempt=None):
         if not input_file or not os.path.exists(input_file):
             raise FileNotFoundError(f"Input nao encontrado: {input_file}")
 
-        base = os.path.join(base_storage, "outputs", str(job_id))
+        base = os.path.join(base_storage, "outputs", prefixo)
         os.makedirs(os.path.dirname(base), exist_ok=True)
 
         # Linhas aceitas e rejeitadas ficam disponiveis para o usuario junto das saidas
@@ -132,6 +134,25 @@ def run_job_by_id(job_id, attempt=None):
         logger.info(f"Job {job_id} salvo com status {status}")
     else:
         logger.warning(f"Job {job_id}: resultado da tentativa {attempt} descartado, posse perdida")
+        _remover_saidas_da_tentativa(base_storage, job_id, attempt)
+
+
+def _remover_saidas_da_tentativa(base_storage: str, job_id, attempt) -> None:
+    """Apaga os arquivos que so a tentativa sem posse produziu"""
+    if attempt is None:
+        return
+    pasta = os.path.join(base_storage, "outputs")
+    prefixo = f"{job_id}_a{attempt}_"
+    try:
+        nomes = os.listdir(pasta)
+    except OSError:
+        return
+    for nome in nomes:
+        if nome.startswith(prefixo):
+            try:
+                os.remove(os.path.join(pasta, nome))
+            except OSError as e:
+                logger.warning(f"Saida obsoleta {nome} nao removida: {e}")
 
 def run_async_task_by_id(task_id: str, attempt=None):
     """Executa tarefas acessórias de análise (ESM, ID Mapping, Compare)"""

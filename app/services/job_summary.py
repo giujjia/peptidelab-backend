@@ -13,10 +13,19 @@ logger = logging.getLogger(__name__)
 MAX_DETALHES = 200
 
 
+# Sufixos da saida FASTA principal; o resumo usa o mesmo prefixo da execucao publicada
+_SUFIXOS_FASTA = ("_output.fasta", "_frameshift.fasta")
+
+
 def caminho_resumo(job) -> Optional[str]:
-    if not getattr(job, "output_fasta_path", None) or getattr(job, "id", None) is None:
+    fasta = getattr(job, "output_fasta_path", None)
+    if not fasta or getattr(job, "id", None) is None:
         return None
-    return os.path.join(os.path.dirname(job.output_fasta_path), f"{job.id}_summary.json")
+    pasta, nome = os.path.split(fasta)
+    for sufixo in _SUFIXOS_FASTA:
+        if nome.endswith(sufixo):
+            return os.path.join(pasta, nome[:-len(sufixo)] + "_summary.json")
+    return os.path.join(pasta, f"{job.id}_summary.json")
 
 
 def _itens(pares) -> list:
