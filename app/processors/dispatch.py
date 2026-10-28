@@ -2,7 +2,10 @@
 
 Usado pelo worker (Job), pelo modo visitante e pelos exemplos, que antes repetiam esta logica
 """
+import os
 from typing import Callable, Dict, Optional, Tuple
+
+from app.core.references import leitura_de_referencias
 
 from app.schemas.job import MutationType
 from app.services.job_summary import gravar_resumo
@@ -34,10 +37,12 @@ def executar(
         raise ValueError(f"Mutation type nao suportado: {mutation_type}")
     saidas = {nome: f"{base_out}{sufixo}" for nome, sufixo in SAIDAS[tipo]}
     caminhos = [saidas[nome] for nome, _ in SAIDAS[tipo]]
-    if tipo in (MutationType.missense, MutationType.indel):
-        resumo = processadores[tipo](input_file, ref_np, *caminhos)
-    else:
-        resumo = processadores[tipo](input_file, ref_nm, nm_cds, *caminhos)
+    # Referencias lidas de um unico conjunto publicado, sem troca no meio do processamento
+    with leitura_de_referencias(os.path.dirname(ref_np)):
+        if tipo in (MutationType.missense, MutationType.indel):
+            resumo = processadores[tipo](input_file, ref_np, *caminhos)
+        else:
+            resumo = processadores[tipo](input_file, ref_nm, nm_cds, *caminhos)
     gravar_resumo(f"{base_out}_summary.json", resumo)
     return saidas, resumo
 

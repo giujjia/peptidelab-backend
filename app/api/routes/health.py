@@ -7,7 +7,10 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 from app.core.database import get_db
-from app.core.references import PROJECT_ROOT, REFERENCE_DIR, REFERENCE_FILES, MANIFEST_FILE, reference_path
+from app.core.references import (
+    PROJECT_ROOT, REFERENCE_DIR, REFERENCE_FILES, MANIFEST_FILE, reference_path,
+    publicacao_em_andamento, referencias_inconsistentes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +42,7 @@ async def readiness_check(db: AsyncSession = Depends(get_db)):
     """Pronto para processar: banco, schema na versao das migracoes e referencias publicadas
 
     Nao valida conteudo cientifico das referencias, so a presenca do conjunto publicado
+    e a ausencia de troca em andamento ou de conjunto inconsistente
     """
     checks = {"database": False, "schema": False, "references": {}}
     try:
@@ -59,6 +63,10 @@ async def readiness_check(db: AsyncSession = Depends(get_db)):
     except (OSError, ValueError):
         checks["references_release"] = None
 
-    pronto = checks["database"] and checks["schema"] and all(checks["references"].values())
+    # Troca em andamento ou conjunto misto nao aceitam processamento
+    checks["references_inconsistent"] = referencias_inconsistentes(REFERENCE_DIR)
+    checks["references_publishing"] = publicacao_em_andamento(REFERENCE_DIR)
+    pronto = (checks["database"] and checks["schema"] and all(checks["references"].values())
+              and not checks["references_publishing"])
     return JSONResponse(status_code=200 if pronto else status.HTTP_503_SERVICE_UNAVAILABLE,
                         content={"status": "ready" if pronto else "not_ready", **checks})
