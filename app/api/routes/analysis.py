@@ -763,6 +763,8 @@ class RemoveContaminantsRequest(BaseModel):
     keyword: str = "contaminant"
     # Sem persistir: so conta e mostra exemplos do que seria removido
     dry_run: bool = False
+    # Versao da aba mostrada na previa; a remocao e recusada se a aba mudou depois
+    expected_version: Optional[int] = None
 
 
 MAX_PATTERN_LENGTH = 200
@@ -803,10 +805,19 @@ def _linhas_que_casam(valores: pd.Series, padrao) -> pd.Series:
     return pd.Series(resultado, index=valores.index, dtype=bool)
 
 
-def _previa_remocao(df: pd.DataFrame, removidas, coluna: str) -> dict:
+def _previa_remocao(df: pd.DataFrame, removidas, coluna: str, versao: Optional[int]) -> dict:
     valores = df.loc[removidas, coluna].astype(str).head(AMOSTRA_REMOCAO).tolist()
     return {"dry_run": True, "removed_count": int(removidas.sum()), "remaining_count": int((~removidas).sum()),
-            "sample_removed": valores}
+            "sample_removed": valores, "sheet_version": versao}
+
+
+def _exigir_versao_da_previa(session, aba: str, versao: Optional[int]) -> None:
+    if versao is None:
+        return
+    if session.sheets.versao_lida(aba) != versao:
+        raise SheetVersionConflict(f"Aba '{aba}' mudou depois da previa")
+    # Mesma checagem repetida na gravacao, sob a trava da aba
+    session.sheets.exigir_versao(aba, versao)
 
 @router.post("/remove-contaminants", dependencies=LIMITE_EDICAO)
 async def remove_contaminants(
@@ -832,7 +843,8 @@ async def remove_contaminants(
         # Fora do event loop: uma expressao cara nao trava as demais requisicoes
         removidas = await run_in_threadpool(_linhas_que_casam, df[req.target_column], padrao)
         if req.dry_run:
-            return _previa_remocao(df, removidas, req.target_column)
+            return _previa_remocao(df, removidas, req.target_column, session.sheets.versao_lida(req.sheet_name))
+        _exigir_versao_da_previa(session, req.sheet_name, req.expected_version)
         df_filtered = df[~removidas].copy()
         removed_count = initial_count - len(df_filtered)
 
@@ -860,6 +872,7 @@ class FilterNumericRequest(BaseModel):
     operator: str
     threshold: float
     dry_run: bool = False
+    expected_version: Optional[int] = None
 
 @router.post("/filter-numeric", dependencies=LIMITE_EDICAO)
 async def filter_numeric(
@@ -899,7 +912,8 @@ async def filter_numeric(
             
         mantidas = mask.fillna(False).astype(bool)
         if req.dry_run:
-            return _previa_remocao(df, ~mantidas, req.target_column)
+            return _previa_remocao(df, ~mantidas, req.target_column, session.sheets.versao_lida(req.sheet_name))
+        _exigir_versao_da_previa(session, req.sheet_name, req.expected_version)
         df_filtered = df[mantidas].copy()
         removed_count = initial_count - len(df_filtered)
 

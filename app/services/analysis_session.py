@@ -46,6 +46,13 @@ class DiskSheetsCache(collections.abc.MutableMapping):
             versao = self.store.escrever_aba(key, value, versao_esperada=self._versoes_lidas.get(key.lower()))
         self._versoes_lidas[key.lower()] = versao
 
+    def versao_lida(self, key: str) -> Optional[int]:
+        return self._versoes_lidas.get(key.lower())
+
+    def exigir_versao(self, key: str, versao: int) -> None:
+        """Proxima gravacao da aba so acontece se ela ainda estiver na versao indicada"""
+        self._versoes_lidas[key.lower()] = versao
+
     def __delitem__(self, key: str):
         self.store.deletar_aba(key)
         self._versoes_lidas.pop(key.lower(), None)
