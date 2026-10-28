@@ -43,19 +43,6 @@ def e_dona(task) -> bool:
     return task.attempts == atual[1] and task.status == "running"
 
 
-def verificar_posse() -> None:
-    """Levanta TentativaObsoleta se a tentativa desta thread perdeu a posse"""
-    atual = tentativa_atual()
-    if atual is None:
-        return
-    from app.core.sync_database import SyncSessionLocal
-    from app.models.async_task import AsyncTask
-    with SyncSessionLocal() as db:
-        task = db.get(AsyncTask, atual[0])
-        if task is None or not e_dona(task):
-            raise TentativaObsoleta(f"Tentativa {atual[1]} da task {atual[0]} perdeu a posse")
-
-
 @contextmanager
 def posse_exclusiva():
     """Mantem a linha da task travada enquanto o bloco grava resultados

@@ -36,28 +36,6 @@ def codigo_aminoacido(aa: str):
 def write_fasta(f, header: str, sequence: str) -> None:
     f.write(f">{_campo(header)}\n{sequence.upper()}\n")
 
-def load_nm_cds_positions(path: str) -> Dict[str, Tuple[str, int, int]]:
-    """Carrega posicoes CDS do TSV, retorna nm -> cds_start, cds_end 1-based"""
-    result: Dict[str, Tuple[str, int, int]] = {}
-    with open(path, "r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line or line.startswith("NM\t"):
-                continue
-            parts = line.split("\t")
-            if len(parts) < 4:
-                continue
-            nm = strip_version(parts[0].strip())
-            np = parts[1].strip()
-            try:
-                cds_start = int(parts[2])
-                cds_end = int(parts[3])
-            except ValueError:
-                continue
-            result[nm] = (np, cds_start, cds_end)
-    return result
-
-
 def accession_version(accession: str) -> Optional[int]:
     """Numero da versao do accession ('NM_1.2' -> 2) ou None se nao informado"""
     m = re.search(r"\.(\d+)$", accession.strip())
