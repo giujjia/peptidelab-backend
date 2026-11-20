@@ -166,3 +166,51 @@ class TestC23Security(unittest.TestCase):
                 data={"mutation_type": "missense", "input_mode": "text", "input_text": "NP_0001.1:p.Arg1His"},
             )
             self.assertEqual(guest.status_code, 507, guest.text)
+
+    def test_guest_file_mode_enforces_10_mutation_limit(self):
+        client = TestClient(app)
+        lines = "\n".join(f"NP_0001.1:p.Arg{i}His" for i in range(1, 12)).encode()
+        resp = client.post(
+            "/api/v1/jobs/guest",
+            data={"mutation_type": "missense", "input_mode": "file"},
+            files={"file": ("muts.tsv", lines, "text/plain")},
+        )
+        self.assertEqual(resp.status_code, 400, resp.text)
+        self.assertIn("10 mutations", resp.json()["detail"])
+
+    def test_compare_and_crossval_validate_columns_and_same_sheet_case_insensitive(self):
+        import pandas as pd
+        from app.services.analysis_session import criar_sessao, remover_sessao
+        client = TestClient(app)
+        sess = criar_sessao({
+            "Round1": pd.DataFrame({"Peptide": ["ACDEFGH"], "Score": [1.0]}),
+            "Round2": pd.DataFrame({"Peptide": ["ACDEFGH"], "Score": [2.0]}),
+        })
+        try:
+            same = client.post(
+                "/api/v1/analysis/run-compare",
+                json={"session_id": sess.session_id, "sheet_a": "Round1", "sheet_b": "round1", "col_key": "Peptide"},
+            )
+            self.assertEqual(same.status_code, 400, same.text)
+
+            bad_col = client.post(
+                "/api/v1/analysis/run-compare",
+                json={"session_id": sess.session_id, "sheet_a": "Round1", "sheet_b": "Round2", "col_key": "MissingCol"},
+            )
+            self.assertEqual(bad_col.status_code, 400, bad_col.text)
+
+            bad_cv = client.post(
+                "/api/v1/analysis/run-crossval",
+                json={
+                    "session_id": sess.session_id,
+                    "sheet_a": "Round1",
+                    "sheet_b": "Round2",
+                    "join_keys": ["Peptide"],
+                    "score_col_a": "Score",
+                    "score_col_b": "MissingScore",
+                    "margin_percentage": 10.0,
+                },
+            )
+            self.assertEqual(bad_cv.status_code, 400, bad_cv.text)
+        finally:
+            remover_sessao(sess.session_id)

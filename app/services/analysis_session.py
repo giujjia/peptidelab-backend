@@ -7,10 +7,12 @@ import sqlite3
 import pandas as pd
 from typing import Dict, List, Optional, Any
 
+from app.core.references import get_storage_dir
+
 logger = logging.getLogger(__name__)
 
 # Permite override de STORAGE_PATH em testes
-BASE_STORAGE = os.environ.get("TEST_STORAGE_PATH", "/app/storage")
+BASE_STORAGE = get_storage_dir()
 SESSIONS_DIR = os.path.join(BASE_STORAGE, "sessions")
 
 SESSION_TTL = 1800

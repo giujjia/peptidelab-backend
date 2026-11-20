@@ -16,12 +16,13 @@ from app.services.job_lifecycle import JobLifecycleService, get_cleanup_service
 from app.models.email_log import EmailLog
 from app.models.email_rate_limit import EmailRateLimit
 from app.models.rate_limit_counter import RateLimitCounter
+from app.core.config import settings
+from app.core.references import get_storage_dir
 from app.services.email_usage_service import gerar_hash_email
 
 logger = logging.getLogger(__name__)
 
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-STORAGE_PATH = os.environ.get("TEST_STORAGE_PATH", os.path.join(PROJECT_ROOT, "storage"))
+STORAGE_PATH = get_storage_dir()
 
 def _liberar_parados(db, model, ativo, pendente, falho, campo_erro, limite):
     """Libera ou falha registros parados; devolve os que viraram falha nesta chamada"""
@@ -80,7 +81,7 @@ def reap_stuck_tasks():
             logger.error(f"Reaper: erro ao notificar falha da task {task_id}: {notif_err}")
 
 def run_sessions_cleanup():
-    """Remove arquivos SQLite de sessões locais expiradas (inatividade > 24h)"""
+    """Remove arquivos SQLite de sessoes locais expiradas (TTL de inatividade e retencao pos tarefa)"""
     try:
         logger.info("Maintenance: iniciando limpeza de sessões analíticas expiradas")
         limpar_sessoes_expiradas()
@@ -158,10 +159,11 @@ def run_purge_failed_jobs(days: int = 7):
             logger.info(f"Maintenance Failed Jobs Purge: {removidos} jobs com falha expurgados.")
 
 
-def run_purge_old_jobs(days: int = 14):
+def run_purge_old_jobs(days: int = None):
     """Remove fisicamente arquivos e deleta jobs criados ha mais de X dias via JobLifecycleService"""
+    retention_days = settings.JOB_RETENTION_DAYS if days is None else days
     with SyncSessionLocal() as db:
-        expurgados = JobLifecycleService.purge_expired_jobs_sync(db, days=days)
+        expurgados = JobLifecycleService.purge_expired_jobs_sync(db, days=retention_days)
         logger.info(f"Maintenance Job Purge concluído: {expurgados} jobs expurgados.")
 
 
@@ -189,16 +191,7 @@ def run_purge_deleted_accounts(days: int = 60):
             for job in jobs:
                 db.delete(job)
 
-            # 2. Remover diretório de storage exclusivo do usuário se existir
-            user_dir = os.path.join(STORAGE_PATH, "users", str(user.id))
-            if os.path.exists(user_dir):
-                try:
-                    shutil.rmtree(user_dir)
-                    logger.info(f"Maintenance Purge: pasta de usuário removida {user_dir}")
-                except Exception as dir_err:
-                    logger.warning(f"Maintenance Purge: falha ao remover pasta {user_dir}: {dir_err}")
-
-            # 3. Tarefas de analise (user_id sem FK), registros de autenticacao e de e-mail da conta
+            # 2. Tarefas de analise (user_id sem FK), registros de autenticacao e de e-mail da conta
             db.execute(delete(AsyncTask).where(AsyncTask.user_id == str(user.id)))
             db.execute(delete(Session).where(Session.user_id == user.id))
             db.execute(delete(EmailVerification).where(EmailVerification.user_id == user.id))
@@ -220,8 +213,9 @@ RETENCAO_AUTH_DIAS = 7
 RETENCAO_EMAIL_LOG_DIAS = 400
 
 
-def run_purge_expired_records(task_days: int = 14):
+def run_purge_expired_records(task_days: int = None):
     """Remove sessoes e tokens vencidos, limites de e-mail expirados, logs antigos e tarefas terminadas"""
+    retention_days = settings.JOB_RETENTION_DAYS if task_days is None else task_days
     agora = datetime.now(timezone.utc)
     limite_auth = agora - timedelta(days=RETENCAO_AUTH_DIAS)
     with SyncSessionLocal() as db:
@@ -238,7 +232,7 @@ def run_purge_expired_records(task_days: int = 14):
         # Tarefa ativa nunca e removida; terminadas seguem a retencao dos Jobs
         tarefas = db.execute(delete(AsyncTask).where(
             AsyncTask.status.in_(("done", "error", "cancelled")),
-            func.coalesce(AsyncTask.finished_at, AsyncTask.created_at) < agora - timedelta(days=task_days),
+            func.coalesce(AsyncTask.finished_at, AsyncTask.created_at) < agora - timedelta(days=retention_days),
         )).rowcount
         db.commit()
     logger.info(f"Maintenance Records Purge: sessoes={sessoes} verificacoes={verificacoes} resets={resets} "

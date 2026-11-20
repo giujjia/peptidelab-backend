@@ -47,30 +47,30 @@ class TestSprint1(unittest.IsolatedAsyncioTestCase):
 
     @patch("app.services.gene_lookup.DB_PATH", DB_TEST_PATH)
     def test_busca_gene_exata(self):
-        from app.services.gene_lookup import _obter_simbolo_gene_db
+        from app.services.gene_lookup import lookup_gene_symbols_batch
         # Validar retorno com chave completa contendo versao
-        simbolo = _obter_simbolo_gene_db("NP_123456.1")
+        simbolo = lookup_gene_symbols_batch(["NP_123456.1"])["NP_123456.1"]
         self.assertEqual(simbolo, "TP53")
 
     @patch("app.services.gene_lookup.DB_PATH", DB_TEST_PATH)
     def test_busca_gene_base(self):
-        from app.services.gene_lookup import _obter_simbolo_gene_db
+        from app.services.gene_lookup import lookup_gene_symbols_batch
         # Validar fallback para coluna accession_base sem versao
-        simbolo = _obter_simbolo_gene_db("NP_123456")
+        simbolo = lookup_gene_symbols_batch(["NP_123456"])["NP_123456"]
         self.assertEqual(simbolo, "TP53")
 
     @patch("app.services.gene_lookup.DB_PATH", DB_TEST_PATH)
     def test_busca_gene_ausente(self):
-        from app.services.gene_lookup import _obter_simbolo_gene_db
+        from app.services.gene_lookup import lookup_gene_symbols_batch
         # Validar comportamento para id inexistente
-        simbolo = _obter_simbolo_gene_db("NP_000000")
-        self.assertIsNone(simbolo)
+        simbolo = lookup_gene_symbols_batch(["NP_000000"])["NP_000000"]
+        self.assertEqual(simbolo, "N/A")
 
     @patch("app.services.gene_lookup.DB_PATH", DB_TEST_PATH)
-    async def test_mapeamento_locci_multiplo(self):
-        from app.services.gene_lookup import locci_to_gene_symbols
+    def test_mapeamento_locci_multiplo(self):
+        from app.services.gene_lookup import lookup_gene_symbols_batch
         # Validar juncao de multiplos locus em string unica
-        result = await locci_to_gene_symbols("NP_123456.1|NM_987654.2")
+        result = lookup_gene_symbols_batch(["NP_123456.1|NM_987654.2"])["NP_123456.1|NM_987654.2"]
         self.assertEqual(result, "TP53, BRCA1")
 
     def test_ttl_atividade_sessao(self):

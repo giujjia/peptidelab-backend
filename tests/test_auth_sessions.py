@@ -106,6 +106,7 @@ class TestAuthSessions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._get(ROTA_OPCIONAL, "abc.def.ghi").status_code, 401)
 
     async def test_opcional_conta_nao_verificada_vira_visitante(self):
+        settings.REQUIRE_EMAIL_VERIFICATION = True
         user = await self._usuario(verificado=False)
         token = await self._token_com_sessao(user)
         with patch("app.api.routes.analysis.select") as sel:
@@ -113,6 +114,12 @@ class TestAuthSessions(unittest.IsolatedAsyncioTestCase):
             sel.assert_not_called()
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json(), [])
+
+    async def test_conta_nao_verificada_liberada_quando_flag_desligada(self):
+        settings.REQUIRE_EMAIL_VERIFICATION = False
+        user = await self._usuario(verificado=False)
+        token = await self._token_com_sessao(user)
+        self.assertEqual(self._get(ROTA_ESTRITA, token).status_code, 200)
 
     # I02 e I03 rota estrita
 

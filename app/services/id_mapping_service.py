@@ -10,7 +10,7 @@ from app.models.async_task import AsyncTask
 from app.services.task_status import atualizar_task
 from app.services.task_attempt import TentativaObsoleta
 from app.services.analysis_session import obter_sessao
-from app.core.references import leitura_de_referencias, publicacao_em_andamento
+from app.core.references import leitura_de_referencias, publicacao_em_andamento, reference_path
 
 logger = logging.getLogger(__name__)
 
@@ -36,11 +36,7 @@ def _uniprot_for(cursor, origin_id: str) -> list:
         result = [r[0] for r in cursor.fetchall()]
     return result
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
-STORAGE_DIR = os.path.join(PROJECT_ROOT, "storage")
-
-DB_PATH = os.path.join(STORAGE_DIR, "data", "id_mappings.db")
+DB_PATH = reference_path("id_mappings")
 
 async def criar_task(
     db: AsyncSession,

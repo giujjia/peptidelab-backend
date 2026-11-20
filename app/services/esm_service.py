@@ -68,6 +68,29 @@ def _obter_status_db(task_id: str) -> Optional[str]:
         task = db.get(AsyncTask, task_id)
         return task.status if task else None
 
+def build_task_metrics(task, now_utc: Optional[datetime] = None) -> dict:
+    now_utc = now_utc or datetime.now(timezone.utc)
+
+    def _norm(dt):
+        if dt is None:
+            return now_utc
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt
+
+    created_at, started_at = _norm(task.created_at), _norm(task.started_at)
+    return {
+        "created_at": created_at.isoformat(),
+        "started_at": started_at.isoformat(),
+        "finished_at": now_utc.isoformat(),
+        "queue_time_seconds": max(0.0, round((started_at - created_at).total_seconds(), 2)),
+        "execution_time_seconds": max(0.0, round((now_utc - started_at).total_seconds(), 2)),
+        "total_time_seconds": max(0.0, round((now_utc - created_at).total_seconds(), 2)),
+        "attempts": task.attempts or 1,
+        "max_attempts": task.max_attempts or 3,
+    }
+
+
 def _registrar_metricas_finais(
     task_id: str,
     status: str,
@@ -79,38 +102,20 @@ def _registrar_metricas_finais(
     Devolve True so quando o status foi gravado; task cancelada ou tentativa obsoleta nao notificam
     """
     now_utc = datetime.now(timezone.utc)
-
-    def _norm(dt):
-        if dt is None:
-            return now_utc
-        if dt.tzinfo is None:
-            return dt.replace(tzinfo=timezone.utc)
-        return dt
+    metricas = None
 
     try:
         with SyncSessionLocal() as db:
             task = db.get(AsyncTask, task_id)
-            tempos = (task.created_at, task.started_at, task.attempts, task.max_attempts) if task else None
-        if tempos:
-            created_at, started_at = _norm(tempos[0]), _norm(tempos[1])
-            finished_at = now_utc
-            metricas = {
-                "created_at": created_at.isoformat(),
-                "started_at": started_at.isoformat(),
-                "finished_at": finished_at.isoformat(),
-                "queue_time_seconds": max(0.0, round((started_at - created_at).total_seconds(), 2)),
-                "execution_time_seconds": max(0.0, round((finished_at - started_at).total_seconds(), 2)),
-                "total_time_seconds": max(0.0, round((finished_at - created_at).total_seconds(), 2)),
-                "attempts": tempos[2] or 1,
-                "max_attempts": tempos[3] or 3,
-            }
-            # Mesma gravacao condicional do status: tentativa obsoleta ou task cancelada nao mudam
-            atualizar_task(task_id, session_factory=SyncSessionLocal, metrics=metricas)
+            if task:
+                metricas = build_task_metrics(task, now_utc)
     except Exception as meta_err:
-        logger.warning(f"Nao foi possivel gravar metricas finais da task {task_id}: {meta_err}")
+        logger.warning(f"Nao foi possivel calcular metricas finais da task {task_id}: {meta_err}")
 
     # Delegar para _atualizar garantindo compatibilidade e mockabilidade
     kwargs = {"status": status, "finished_at": now_utc}
+    if metricas is not None:
+        kwargs["metrics"] = metricas
     if progress is not None:
         kwargs["progress"] = progress
     if error is not None:

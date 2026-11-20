@@ -80,8 +80,9 @@ class TestMultiplasOrigens(_Base):
 
     def test_gene_pela_base_lista_simbolos_distintos(self):
         _criar_referencia(self.ref, genes=[("NM_1.1", "NM_1", "GA"), ("NM_1.2", "NM_1", "GB")])
-        self.assertEqual(gene_lookup._obter_simbolo_gene_db("NM_1.9"), "GA|GB")
-        self.assertEqual(gene_lookup._obter_simbolo_gene_db("NM_1.2"), "GB")
+        res = gene_lookup.lookup_gene_symbols_batch(["NM_1.9", "NM_1.2"])
+        self.assertEqual(res["NM_1.9"], "GA|GB")
+        self.assertEqual(res["NM_1.2"], "GB")
 
 
 class TestReferenciaGenes(_Base):
@@ -110,11 +111,11 @@ class TestReferenciaGenes(_Base):
 
     def test_cache_invalidado_quando_referencia_muda(self):
         _criar_referencia(self.ref, genes=[("NP_1", "NP_1", "ANTIGO")])
-        self.assertEqual(gene_lookup._obter_simbolo_gene_db("NP_1"), "ANTIGO")
+        self.assertEqual(gene_lookup.lookup_gene_symbols_batch(["NP_1"])["NP_1"], "ANTIGO")
         os.remove(self.ref)
         _criar_referencia(self.ref, genes=[("NP_1", "NP_1", "NOVO"), ("NP_2", "NP_2", "X")])
         os.utime(self.ref, (os.path.getatime(self.ref), os.path.getmtime(self.ref) + 10))
-        self.assertEqual(gene_lookup._obter_simbolo_gene_db("NP_1"), "NOVO")
+        self.assertEqual(gene_lookup.lookup_gene_symbols_batch(["NP_1"])["NP_1"], "NOVO")
 
 
 if __name__ == "__main__":

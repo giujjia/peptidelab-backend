@@ -392,26 +392,25 @@ def _save_import(session, new_sheets: Dict[str, pd.DataFrame]) -> dict:
     }
 
 
-# --- ROTAS QUE EXIGEM AUTENTICAÇÃO ESTRITA (VINCULAÇÃO DE JOBS DO BANCO) ---
+# Rotas de integracao com Jobs e tarefas da sessao (autenticacao opcional ou estrita conforme a rota)
 
 @router.get("/jobs")
 async def listar_jobs_disponiveis(
     user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
+    db: AsyncSession = Depends(get_db),
 ):
     """Lista Jobs COMPLETED do usuario logado para conexao com a tabela (retorna [] para visitantes)"""
     if not user_id:
         return []
 
-    from app.core.database import AsyncSessionLocal
     from app.models.job import Job, JobStatus
 
-    async with AsyncSessionLocal() as db:
-        result = await db.execute(
-            select(Job)
-            .where(Job.user_id == user_id, Job.status == JobStatus.COMPLETED)
-            .order_by(Job.created_at.desc())
-        )
-        jobs = result.scalars().all()
+    result = await db.execute(
+        select(Job)
+        .where(Job.user_id == user_id, Job.status == JobStatus.COMPLETED)
+        .order_by(Job.created_at.desc())
+    )
+    jobs = result.scalars().all()
 
     return [
         {
@@ -495,7 +494,7 @@ async def _job_with_relation(db: AsyncSession, job_id: str, user_id: uuid.UUID):
 @router.post("/load-job-session/{job_id}")
 async def carregar_sessao_de_job(
     job_id: str,
-    user_id: Optional[uuid.UUID] = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db)
 ):
     """Cria uma nova sessão de análise diretamente a partir dos resultados de um Job concluído"""
@@ -1182,12 +1181,19 @@ async def run_compare(
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
 
+    summaries = {}
     for sheet in (req.sheet_a, req.sheet_b):
-        if sheet not in session.sheets:
+        info = session.sheet_summary(sheet)
+        if not info:
             raise HTTPException(status_code=404, detail=f"Sheet '{sheet}' not found")
+        summaries[sheet] = set(info["columns"])
 
-    if req.sheet_a == req.sheet_b:
+    if req.sheet_a.strip().lower() == req.sheet_b.strip().lower():
         raise HTTPException(status_code=400, detail="Sheets must be different")
+
+    for sheet in (req.sheet_a, req.sheet_b):
+        if req.col_key not in summaries[sheet]:
+            raise HTTPException(status_code=400, detail=f"Column '{req.col_key}' not found in sheet '{sheet}'")
 
     # Contagem e criacao protegidas juntas contra submissoes simultaneas
     async with vaga_de_tarefa(db, uid_str, req.session_id):
@@ -1242,15 +1248,29 @@ async def run_crossval(
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
 
+    summaries = {}
     for sheet in (req.sheet_a, req.sheet_b):
-        if sheet not in session.sheets:
+        info = session.sheet_summary(sheet)
+        if not info:
             raise HTTPException(status_code=404, detail=f"Sheet '{sheet}' not found")
+        summaries[sheet] = set(info["columns"])
 
-    if req.sheet_a == req.sheet_b:
+    if req.sheet_a.strip().lower() == req.sheet_b.strip().lower():
         raise HTTPException(status_code=400, detail="Sheets must be different")
 
     if not req.join_keys:
         raise HTTPException(status_code=400, detail="At least one join_key must be specified")
+
+    cols_a, cols_b = summaries[req.sheet_a], summaries[req.sheet_b]
+    for key in req.join_keys:
+        if key not in cols_a:
+            raise HTTPException(status_code=400, detail=f"Join key '{key}' not found in sheet '{req.sheet_a}'")
+        if key not in cols_b:
+            raise HTTPException(status_code=400, detail=f"Join key '{key}' not found in sheet '{req.sheet_b}'")
+    if req.score_col_a not in cols_a:
+        raise HTTPException(status_code=400, detail=f"Column '{req.score_col_a}' not found in sheet '{req.sheet_a}'")
+    if req.score_col_b not in cols_b:
+        raise HTTPException(status_code=400, detail=f"Column '{req.score_col_b}' not found in sheet '{req.sheet_b}'")
 
     # Contagem e criacao protegidas juntas contra submissoes simultaneas
     async with vaga_de_tarefa(db, uid_str, req.session_id):

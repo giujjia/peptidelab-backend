@@ -109,7 +109,7 @@ async def get_current_user_id(
 ) -> uuid.UUID:
     user = await _usuario_do_token(credentials.credentials, db)
 
-    if not user.is_verified:
+    if settings.REQUIRE_EMAIL_VERIFICATION and not user.is_verified:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account not verified. Please confirm your email.",
@@ -125,14 +125,14 @@ async def get_optional_user_id(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_optional),
     db: AsyncSession = Depends(get_db)
 ) -> Optional[uuid.UUID]:
-    """Retorna o ID do usuário autenticado, ou None para visitante
+    """Retorna o ID do usuario autenticado, ou None para visitante
 
-    Sem credencial ou com conta nao verificada a requisicao segue como visitante.
+    Sem credencial ou com conta nao verificada (quando exigida) segue como visitante.
     Credencial invalida, revogada ou expirada recebe 401
     """
     if not credentials:
         return None
     user = await _usuario_do_token(credentials.credentials, db)
-    if not user.is_verified:
+    if settings.REQUIRE_EMAIL_VERIFICATION and not user.is_verified:
         return None
     return user.id

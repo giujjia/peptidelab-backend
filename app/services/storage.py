@@ -4,6 +4,7 @@ import uuid
 import aiofiles
 from fastapi import HTTPException, UploadFile
 from app.core.config import settings
+from app.core.references import get_storage_dir
 
 MAX_FILE_SIZE = 10 * 1024 * 1024
 ALLOWED_EXTENSIONS = {".txt", ".tsv", ".csv", ".xlsx"}
@@ -18,7 +19,7 @@ ALLOWED_MIME_TYPES = {
 
 
 def ensure_disk_space(path: str = None) -> None:
-    target = path or os.environ.get("TEST_STORAGE_PATH", "/app/storage")
+    target = path or get_storage_dir()
     while target and not os.path.exists(target):
         parent = os.path.dirname(target)
         if parent == target:
@@ -37,7 +38,7 @@ def ensure_disk_space(path: str = None) -> None:
 
 
 async def save_upload_file(upload_file: UploadFile, category: str = "jobs", allowed_extensions=None) -> str:
-    base_uploads = os.path.join(os.environ.get("TEST_STORAGE_PATH", "/app/storage"), "uploads")
+    base_uploads = os.path.join(get_storage_dir(), "uploads")
     ensure_disk_space(base_uploads)
     category_path = os.path.join(base_uploads, category)
     if not os.path.exists(category_path):

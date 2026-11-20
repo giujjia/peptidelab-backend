@@ -12,9 +12,8 @@ from app.services.job_cleanup import JobCleanupService, JobDeletionResult
 logger = logging.getLogger(__name__)
 
 def get_cleanup_service() -> JobCleanupService:
-    from app.core.config import settings
-    storage_root = os.environ.get("TEST_STORAGE_PATH", getattr(settings, "STORAGE_DIR", "/app/storage"))
-    return JobCleanupService(Path(storage_root))
+    from app.core.references import get_storage_dir
+    return JobCleanupService(Path(get_storage_dir()))
 
 MSG_EM_EXECUCAO = "Job is currently processing; wait for completion before deleting it."
 
@@ -69,12 +68,14 @@ class JobLifecycleService:
         return True, "Job and files deleted successfully", deletion_result
 
     @staticmethod
-    def purge_expired_jobs_sync(db_session, days: int = 14) -> int:
+    def purge_expired_jobs_sync(db_session, days: int = None) -> int:
         """
         Rotina síncrona para workers de manutenção. Expurga jobs criados há mais de X dias.
         Preserva registros cujos arquivos falharem ou apresentarem violação de segurança.
         """
-        limite = datetime.now(timezone.utc) - timedelta(days=days)
+        from app.core.config import settings
+        retention_days = settings.JOB_RETENTION_DAYS if days is None else days
+        limite = datetime.now(timezone.utc) - timedelta(days=retention_days)
         logger.info(f"Maintenance Job Purge: buscando jobs criados antes de {limite}")
 
         # Job ainda na fila ou em execucao nunca e expurgado por idade

@@ -15,18 +15,16 @@ from app.services.id_mapping_service import run_id_mapping
 from app.services.compare_service import run_compare, run_cross_validate
 from app.services.session_store import SheetVersionConflict
 from app.services.analysis_session import reter_sessao
+from app.core.references import get_storage_dir, reference_path
 from app.processors import dispatch
 from app.services.task_attempt import TentativaObsoleta, definir_tentativa, limpar_tentativa
+from app.services.task_status import _mesclar
 
 logger = logging.getLogger(__name__)
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
-STORAGE_DIR = os.path.join(PROJECT_ROOT, "storage")
-
-REF_NP = os.path.join(STORAGE_DIR, "data", "refseqHumanFullNP.fasta")
-REF_NM = os.path.join(STORAGE_DIR, "data", "refseqHumanFullNM.fasta")
-NM_CDS = os.path.join(STORAGE_DIR, "data", "nm_cds_positions.tsv")
+REF_NP = reference_path("refseq_proteins")
+REF_NM = reference_path("refseq_rna")
+NM_CDS = reference_path("nm_cds_positions")
 
 def run_job_by_id(job_id, attempt=None):
     """Executa um Job de processamento bioinformatico de mutacoes
@@ -65,7 +63,7 @@ def run_job_by_id(job_id, attempt=None):
     status = None
 
     temp_input_file = None
-    base_storage = os.environ.get("TEST_STORAGE_PATH", "/app/storage")
+    base_storage = get_storage_dir()
     try:
         
         # resolve arquivo de input
@@ -272,19 +270,21 @@ def _executar_async_task(task_id: str, attempt):
                 db.commit()
                 return
             logger.error(f"AsyncTask {task_id} encerrada como error definitivo ({task.attempts}/{task.max_attempts}).")
+            from app.services.esm_service import build_task_metrics, despachar_notificacao_task
+            now_utc = datetime.now(timezone.utc)
             safe_err = "Sheet changed during task execution. Reload and try again." if isinstance(e, SheetVersionConflict) else "Task execution failed on the server"
             res = db.execute(update(AsyncTask).where(dona).values(
-                status="error", error=safe_err, finished_at=datetime.now(timezone.utc)
+                status="error",
+                error=safe_err,
+                finished_at=now_utc,
+                result_metadata=_mesclar(task.result_metadata, {"metrics": build_task_metrics(task, now_utc)}),
             ))
             db.commit()
             if res.rowcount != 1:
                 logger.warning(f"AsyncTask {task_id}: erro da tentativa {attempt} descartado, posse perdida")
                 return
 
-        from app.services.esm_service import _registrar_metricas_finais, despachar_notificacao_task
-        # Status ja e error, entao a metrica final e gravada sem exigir posse de running
         limpar_tentativa()
-        _registrar_metricas_finais(task_id, status="error", error=safe_err)
         if payload_data.get("notify_email") and payload_data.get("user_email"):
             despachar_notificacao_task(
                 task_id=task_id,

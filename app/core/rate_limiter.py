@@ -1,3 +1,4 @@
+import functools
 import ipaddress
 import logging
 import random
@@ -17,10 +18,10 @@ _UPSERT = text(
 _EXPURGO = text("DELETE FROM rate_limit_counters WHERE reset_at <= :agora")
 
 
-def _redes_confiaveis():
-    from app.core.config import settings
+@functools.lru_cache(maxsize=8)
+def _parse_trusted_proxies(raw: str) -> tuple:
     redes = []
-    for item in settings.TRUSTED_PROXIES.split(","):
+    for item in raw.split(","):
         item = item.strip()
         if not item:
             continue
@@ -28,7 +29,12 @@ def _redes_confiaveis():
             redes.append(ipaddress.ip_network(item, strict=False))
         except ValueError:
             logger.warning(f"TRUSTED_PROXIES: entrada invalida ignorada: {item}")
-    return redes
+    return tuple(redes)
+
+
+def _redes_confiaveis():
+    from app.core.config import settings
+    return _parse_trusted_proxies(settings.TRUSTED_PROXIES)
 
 
 def get_client_ip(request: Request) -> str:

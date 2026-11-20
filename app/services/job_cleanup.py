@@ -24,10 +24,8 @@ class JobCleanupService:
         self.base_dir = base_storage_dir.resolve()
 
     def get_allowed_base_dirs(self) -> List[Path]:
-        from app.core.config import settings
-        dirs = [self.base_dir]
-        prod_storage = getattr(settings, "STORAGE_DIR", "/app/storage")
-        dirs.append(Path(prod_storage).resolve())
+        from app.core.references import get_storage_dir
+        dirs = [self.base_dir, Path(get_storage_dir()).resolve()]
         test_storage = os.environ.get("TEST_STORAGE_PATH")
         if test_storage:
             dirs.append(Path(test_storage).resolve())

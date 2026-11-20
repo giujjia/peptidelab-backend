@@ -8,7 +8,6 @@ from typing import List, Tuple
 
 from app.scripts.builders._refseq_ftp import (
     BASE_URL,
-    NETWORK_TIMEOUT,
     download_file_if_needed,
     fetch_matching_files,
     get_remote_last_modified,

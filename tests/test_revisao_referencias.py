@@ -89,11 +89,11 @@ class TestPublicacaoReversivel:
         conn.close()
         monkeypatch.setattr(gene_lookup, "DB_PATH", str(banco))
         gene_lookup._gene_cache.clear()
-        assert gene_lookup._obter_simbolo_gene_db("NP_1") == "GA"
+        assert gene_lookup.lookup_gene_symbols_batch(["NP_1"])["NP_1"] == "GA"
         (tmp_path / references.PUBLISHING_FLAG).write_text("nova")
         gene_lookup._gene_cache.clear()
         with pytest.raises(gene_lookup.GeneReferenceUnavailable):
-            gene_lookup._obter_simbolo_gene_db("NP_1")
+            gene_lookup.lookup_gene_symbols_batch(["NP_1"])
 
     def test_visitante_recebe_503_durante_a_troca(self, monkeypatch):
         monkeypatch.setattr(jobs, "publicacao_em_andamento", lambda: True)

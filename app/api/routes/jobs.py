@@ -24,7 +24,7 @@ from app.schemas.job import JobResponse, MutationType
 from app.services.storage import ensure_disk_space, save_upload_file
 from app.services.job_summary import caminho_resumo, ler_resumo
 from app.processors import dispatch
-from app.core.references import publicacao_em_andamento
+from app.core.references import get_storage_dir, publicacao_em_andamento, reference_path
 from app.core.rate_limiter import rate_limiter
 from app.core.config import settings
 import os
@@ -35,13 +35,9 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(SCRIPT_DIR)))
-STORAGE_DIR = os.path.join(PROJECT_ROOT, "storage")
-
-REF_NP = os.path.join(STORAGE_DIR, "data", "refseqHumanFullNP.fasta")
-REF_NM = os.path.join(STORAGE_DIR, "data", "refseqHumanFullNM.fasta")
-NM_CDS = os.path.join(STORAGE_DIR, "data", "nm_cds_positions.tsv")
+REF_NP = reference_path("refseq_proteins")
+REF_NM = reference_path("refseq_rna")
+NM_CDS = reference_path("nm_cds_positions")
 
 def cleanup_guest_dir(directory: str):
     try:
@@ -232,7 +228,7 @@ async def create_job(
         raise
 
     resp = JobResponse.model_validate(job)
-    resp.size_bytes = 0
+    resp.size_bytes = _tamanho_arquivo(job.file_url)
     return resp
 
 @router.get("/", response_model=List[JobResponse])
@@ -384,13 +380,16 @@ async def guest_analysis(
         ext = os.path.splitext(file.filename or "")[1].lower()
         if ext not in JOB_INPUT_EXTENSIONS:
             raise HTTPException(status_code=400, detail=_formato_invalido(ext))
-        # Limite de 100 KB
+        # Limite de 100 KB e 10 mutacoes tambem no modo arquivo
         content = await file.read(100 * 1024 + 1)
         if len(content) > 100 * 1024:
             raise HTTPException(status_code=400, detail="File size exceeds the 100 KB limit for Guest Mode")
+        muts = [line.strip() for line in content.decode("utf-8", errors="ignore").splitlines() if line.strip()]
+        if len(muts) > 10:
+            raise HTTPException(status_code=400, detail="Limit of 10 mutations exceeded for Guest Mode")
 
     request_uuid = str(uuid.uuid4())
-    base_storage = os.environ.get("TEST_STORAGE_PATH", "/app/storage")
+    base_storage = get_storage_dir()
     guest_dir = os.path.join(base_storage, "guest", request_uuid)
     os.makedirs(guest_dir, exist_ok=True)
 

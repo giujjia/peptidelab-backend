@@ -48,7 +48,7 @@ from app.services.email_service import enviar_email_verificacao, enviar_email_re
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(tags=["Auth"])
+router = APIRouter()
 
 
 async def _issue_email_verification(db: AsyncSession, user_id: uuid.UUID) -> str:

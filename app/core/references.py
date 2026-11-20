@@ -5,7 +5,13 @@ import time
 from contextlib import contextmanager
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-REFERENCE_DIR = os.path.join(PROJECT_ROOT, "storage", "data")
+STORAGE_ROOT = os.path.join(PROJECT_ROOT, "storage")
+REFERENCE_DIR = os.path.join(STORAGE_ROOT, "data")
+
+
+def get_storage_dir() -> str:
+    from app.core.config import settings
+    return os.environ.get("TEST_STORAGE_PATH") or settings.STORAGE_DIR or STORAGE_ROOT
 
 # Nome publico do componente e arquivo publicado em REFERENCE_DIR
 REFERENCE_FILES = {

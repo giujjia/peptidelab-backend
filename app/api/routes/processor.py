@@ -15,19 +15,18 @@ from app.processors.indel import process_indel
 from app.processors.frameshift import process_frameshift
 from app.processors.stoploss import process_stoploss
 from app.processors import dispatch
-from app.core.references import publicacao_em_andamento
+from app.core.references import PROJECT_ROOT, get_storage_dir, publicacao_em_andamento, reference_path
+from app.services.storage import ensure_disk_space
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 EXAMPLES_DIR = os.path.join(PROJECT_ROOT, "app", "static", "examples")
 
-REF_NP = os.path.join(PROJECT_ROOT, "storage", "data", "refseqHumanFullNP.fasta")
-REF_NM = os.path.join(PROJECT_ROOT, "storage", "data", "refseqHumanFullNM.fasta")
-NM_CDS = os.path.join(PROJECT_ROOT, "storage", "data", "nm_cds_positions.tsv")
+REF_NP = reference_path("refseq_proteins")
+REF_NM = reference_path("refseq_rna")
+NM_CDS = reference_path("nm_cds_positions")
 
 EXAMPLE_MAP = {
     "missense": {"file": "missense_example.tsv", "media_type": "text/tab-separated-values", "type": MutationType.missense},
@@ -110,13 +109,14 @@ async def run_ephemeral_example(
 
     if publicacao_em_andamento():
         raise HTTPException(status_code=503, detail="Reference data is being updated. Try again in a minute.")
+    ensure_disk_space()
     meta = EXAMPLE_MAP[mutation_type]
     file_path = os.path.join(EXAMPLES_DIR, meta["file"])
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="Base example file not found")
 
     request_uuid = str(uuid.uuid4())
-    base_storage = os.environ.get("TEST_STORAGE_PATH", os.path.join(PROJECT_ROOT, "storage"))
+    base_storage = get_storage_dir()
     temp_dir = os.path.join(base_storage, "guest", f"example_{request_uuid}")
     input_file = os.path.join(temp_dir, meta["file"])
     base_out = os.path.join(temp_dir, "output")

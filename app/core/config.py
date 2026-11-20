@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     RUN_MIGRATIONS_ON_STARTUP: bool = True
 
     USER_STORAGE_QUOTA: int = 200 * 1024 * 1024
+    STORAGE_DIR: str = ""
     REQUIRE_EMAIL_VERIFICATION: bool = False
 
     # Origens cujo X-Real-IP e aceito (IPs ou redes CIDR separados por virgula)

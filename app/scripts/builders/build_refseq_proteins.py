@@ -5,7 +5,6 @@ from typing import List
 
 from app.scripts.builders._refseq_ftp import (
     BASE_URL,
-    NETWORK_TIMEOUT,
     cleanup_dir,
     concatenate_filtered_fasta,
     download_file_if_needed,
