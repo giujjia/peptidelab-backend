@@ -158,8 +158,8 @@ def run_purge_failed_jobs(days: int = 7):
             logger.info(f"Maintenance Failed Jobs Purge: {removidos} jobs com falha expurgados.")
 
 
-def run_purge_old_jobs(days: int = 60):
-    """Remove fisicamente arquivos e deleta jobs criados há 60+ dias via JobLifecycleService"""
+def run_purge_old_jobs(days: int = 14):
+    """Remove fisicamente arquivos e deleta jobs criados ha mais de X dias via JobLifecycleService"""
     with SyncSessionLocal() as db:
         expurgados = JobLifecycleService.purge_expired_jobs_sync(db, days=days)
         logger.info(f"Maintenance Job Purge concluído: {expurgados} jobs expurgados.")
@@ -220,7 +220,7 @@ RETENCAO_AUTH_DIAS = 7
 RETENCAO_EMAIL_LOG_DIAS = 400
 
 
-def run_purge_expired_records(task_days: int = 60):
+def run_purge_expired_records(task_days: int = 14):
     """Remove sessoes e tokens vencidos, limites de e-mail expirados, logs antigos e tarefas terminadas"""
     agora = datetime.now(timezone.utc)
     limite_auth = agora - timedelta(days=RETENCAO_AUTH_DIAS)

@@ -166,6 +166,18 @@ async def create_job(
             detail=f"Limit of {settings.JOBS_MAX_ACTIVE_USER} running jobs reached. Wait for one to finish."
         )
 
+    total_saved = (await db.execute(
+        select(func.count()).select_from(Job).where(Job.user_id == user_id)
+    )).scalar_one()
+    if total_saved >= settings.JOBS_MAX_SAVED_USER:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Limit of {settings.JOBS_MAX_SAVED_USER} saved jobs reached. Delete an old job to free up space. "
+                f"Note: All result files are kept for up to {settings.JOB_RETENTION_DAYS} days."
+            ),
+        )
+
     usage = await get_user_storage_usage(user_id, db)
     if usage >= settings.USER_STORAGE_QUOTA:
         raise _erro_cota()

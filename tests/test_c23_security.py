@@ -121,3 +121,32 @@ class TestC23Security(unittest.TestCase):
 
         old_check = client.get("/api/v1/jobs/", headers=headers)
         self.assertEqual(old_check.status_code, 401)
+
+    def test_saved_jobs_limit_and_14_day_retention_default(self):
+        self.assertEqual(settings.JOB_RETENTION_DAYS, 14)
+        self.assertEqual(settings.JOBS_MAX_SAVED_USER, 50)
+
+        client = TestClient(app)
+        reg = client.post(
+            "/api/v1/auth/register",
+            json={"email": "max_saved_jobs@example.com", "password": "secret123"},
+        )
+        self.assertEqual(reg.status_code, 201, reg.text)
+        headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+        with mock.patch.object(settings, "JOBS_MAX_SAVED_USER", 1):
+            first = client.post(
+                "/api/v1/jobs/",
+                data={"mutation_type": "missense", "input_mode": "text", "input_text": "NP_0001.1:p.Arg1His"},
+                headers=headers,
+            )
+            self.assertEqual(first.status_code, 201, first.text)
+
+            second = client.post(
+                "/api/v1/jobs/",
+                data={"mutation_type": "missense", "input_mode": "text", "input_text": "NP_0001.1:p.Arg1His"},
+                headers=headers,
+            )
+            self.assertEqual(second.status_code, 400, second.text)
+            self.assertIn("saved jobs", second.json()["detail"])
+            self.assertIn("14 days", second.json()["detail"])

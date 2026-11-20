@@ -69,9 +69,9 @@ class JobLifecycleService:
         return True, "Job and files deleted successfully", deletion_result
 
     @staticmethod
-    def purge_expired_jobs_sync(db_session, days: int = 60) -> int:
+    def purge_expired_jobs_sync(db_session, days: int = 14) -> int:
         """
-        Rotina síncrona para workers de manutenção. Expurga jobs criados há 60+ dias.
+        Rotina síncrona para workers de manutenção. Expurga jobs criados há mais de X dias.
         Preserva registros cujos arquivos falharem ou apresentarem violação de segurança.
         """
         limite = datetime.now(timezone.utc) - timedelta(days=days)

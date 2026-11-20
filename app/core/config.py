@@ -38,8 +38,9 @@ class Settings(BaseSettings):
 
     # Cota do Processor: Jobs ativos reservam saida estimada como multiplo da entrada
     JOBS_MAX_ACTIVE_USER: int = 3
+    JOBS_MAX_SAVED_USER: int = 50
     JOB_OUTPUT_RESERVE_FACTOR: int = 3
-    JOB_RETENTION_DAYS: int = 60
+    JOB_RETENTION_DAYS: int = 14
 
     # Resend & Email Limits Configuration
     RESEND_API_KEY: str = ""
