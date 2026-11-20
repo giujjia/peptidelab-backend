@@ -5,6 +5,9 @@ import logging
 import urllib.request
 from typing import List, Tuple
 
+# Conexao parada nao trava o setup para sempre; o download continua enquanto chegam dados
+NETWORK_TIMEOUT = 120
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 
@@ -52,7 +55,7 @@ def build() -> None:
     linhas_salvas = 0
     
     try:
-        with urllib.request.urlopen(req) as response:
+        with urllib.request.urlopen(req, timeout=NETWORK_TIMEOUT) as response:
             with gzip.GzipFile(fileobj=response, mode="rb") as gz_file:
                 cabecalho_validado = False
                 for line in gz_file:

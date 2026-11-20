@@ -6,6 +6,9 @@ import sqlite3
 import urllib.request
 from typing import Set
 
+# Conexao parada nao trava o setup para sempre; o download continua enquanto chegam dados
+NETWORK_TIMEOUT = 120
+
 URL = "https://ftp.uniprot.org/pub/databases/uniprot/current_release/knowledgebase/idmapping/by_organism/HUMAN_9606_idmapping.dat.gz"
 TARGET_DBS: Set[str] = {"RefSeq"}
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -71,7 +74,7 @@ def build_mapping() -> None:
     
     try:
         req = urllib.request.Request(URL, headers={'User-Agent': 'Mozilla/5.0 (Bioinformatics Pipeline)'})
-        with urllib.request.urlopen(req) as response:
+        with urllib.request.urlopen(req, timeout=NETWORK_TIMEOUT) as response:
             # GzipFile aceita o stream da response e descompacta na memoria (bloco por bloco)
             with gzip.GzipFile(fileobj=response, mode='rb') as gz_file:
                 for line in gz_file:

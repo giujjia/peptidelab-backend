@@ -31,11 +31,6 @@ class JobCleanupService:
         test_storage = os.environ.get("TEST_STORAGE_PATH")
         if test_storage:
             dirs.append(Path(test_storage).resolve())
-
-        tests_dir = Path("/app/tests").resolve()
-        if tests_dir.exists():
-            dirs.append(tests_dir)
-
         return list(set(dirs))
 
     def _alvo(self, file_path: str) -> Path:

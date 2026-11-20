@@ -91,7 +91,7 @@ class TestSprint4(unittest.IsolatedAsyncioTestCase):
             data={"mutation_type": "missense", "input_mode": "text", "input_text": "MOCK_SEQUENCE"}
         )
         self.assertEqual(response.status_code, 400)
-        self.assertIn("Cota de armazenamento excedida", response.json()["detail"])
+        self.assertIn("Storage quota exceeded", response.json()["detail"])
 
         # Excluir o job para liberar espaco
         response_del = self.client.delete(f"/api/v1/jobs/{job_id}", headers=self.headers)

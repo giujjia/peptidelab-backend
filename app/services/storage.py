@@ -3,8 +3,6 @@ import uuid
 import aiofiles
 from fastapi import UploadFile
 
-STORAGE_PATH = os.path.join(os.environ.get("TEST_STORAGE_PATH", "/app/storage"), "uploads")
-
 MAX_FILE_SIZE = 10 * 1024 * 1024
 ALLOWED_EXTENSIONS = {".txt", ".tsv", ".csv", ".xlsx"}
 ALLOWED_MIME_TYPES = {
@@ -26,11 +24,11 @@ async def save_upload_file(upload_file: UploadFile, category: str = "jobs", allo
     ext = os.path.splitext(filename)[1].lower()
     # Cada rota informa os formatos que realmente consegue ler
     if ext not in (allowed_extensions or ALLOWED_EXTENSIONS):
-        raise ValueError(f"Extensao de arquivo nao permitida: {ext}")
+        raise ValueError(f"File extension not allowed: {ext}")
 
     content_type = upload_file.content_type
     if not content_type or (content_type not in ALLOWED_MIME_TYPES and not content_type.startswith("text/")):
-        raise ValueError(f"Tipo MIME nao permitido: {content_type}")
+        raise ValueError(f"MIME type not allowed: {content_type}")
 
     unique_filename = f"{uuid.uuid4()}{ext}"
     file_path = os.path.join(category_path, unique_filename)
@@ -41,7 +39,7 @@ async def save_upload_file(upload_file: UploadFile, category: str = "jobs", allo
             while content := await upload_file.read(1024 * 1024):
                 total_size += len(content)
                 if total_size > MAX_FILE_SIZE:
-                    raise ValueError("Arquivo excede o limite maximo de 10MB")
+                    raise ValueError("File exceeds the 10MB maximum limit")
                 await out_file.write(content)
     except BaseException:
         # Falha no meio da copia nao deixa arquivo parcial

@@ -16,7 +16,7 @@ def get_cleanup_service() -> JobCleanupService:
     storage_root = os.environ.get("TEST_STORAGE_PATH", getattr(settings, "STORAGE_DIR", "/app/storage"))
     return JobCleanupService(Path(storage_root))
 
-MSG_EM_EXECUCAO = "Job em processamento; aguarde a conclusão para excluí-lo."
+MSG_EM_EXECUCAO = "Job is currently processing; wait for completion before deleting it."
 
 
 class JobLifecycleService:
@@ -31,14 +31,14 @@ class JobLifecycleService:
             try:
                 job_id = uuid.UUID(job_id)
             except ValueError:
-                return False, "Job não encontrado ou acesso não autorizado", JobDeletionResult()
+                return False, "Job not found or access denied", JobDeletionResult()
 
         result = await db.execute(
             select(Job).where(Job.id == job_id, Job.user_id == user_id)
         )
         job = result.scalars().first()
         if not job:
-            return False, "Job não encontrado ou acesso não autorizado", JobDeletionResult()
+            return False, "Job not found or access denied", JobDeletionResult()
 
         if job.status == JobStatus.PROCESSING:
             return False, MSG_EM_EXECUCAO, JobDeletionResult()
@@ -52,7 +52,7 @@ class JobLifecycleService:
             # Falha aqui deixa arquivo orfao, que a reconciliacao diaria remove
             deletion_result = cleanup_service.delete_job_files(job)
             logger.info(f"Job pendente {job_id} cancelado e excluido: {deletion_result}")
-            return True, "Job e arquivos excluídos com sucesso", deletion_result
+            return True, "Job and files deleted successfully", deletion_result
 
         deletion_result = cleanup_service.delete_job_files(job)
 
@@ -61,12 +61,12 @@ class JobLifecycleService:
                 f"Deleção incompleta para job {job_id}: failed={deletion_result.failed}, "
                 f"violations={deletion_result.security_violations}. Registro mantido no DB."
             )
-            return False, "Falha na exclusão dos arquivos físicos do job. O registro foi mantido para retenção.", deletion_result
+            return False, "Failed to delete physical job files. The record was retained.", deletion_result
 
         await db.delete(job)
         await db.commit()
         logger.info(f"Job {job_id} e seus arquivos foram excluídos com sucesso do banco e disk.")
-        return True, "Job e arquivos excluídos com sucesso", deletion_result
+        return True, "Job and files deleted successfully", deletion_result
 
     @staticmethod
     def purge_expired_jobs_sync(db_session, days: int = 60) -> int:

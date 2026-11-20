@@ -18,6 +18,9 @@ except ImportError:
     )
     raise
 
+# Conexao parada nao trava o setup para sempre; o download continua enquanto chegam dados
+NETWORK_TIMEOUT = 120
+
 BASE_URL = "https://ftp.ncbi.nlm.nih.gov/refseq/H_sapiens/mRNA_Prot/"
 FILE_PATTERN = re.compile(r"human\.\d+\.rna\.gbff\.gz")
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -42,7 +45,7 @@ def setup_logging() -> None:
 
 def fetch_directory_listing() -> List[str]:
     logging.info("Consultando indice FTP em %s", BASE_URL)
-    response = urllib.request.urlopen(BASE_URL)
+    response = urllib.request.urlopen(BASE_URL, timeout=NETWORK_TIMEOUT)
     html = response.read().decode("utf-8", errors="replace")
     files = FILE_PATTERN.findall(html)
 
@@ -59,7 +62,7 @@ def fetch_directory_listing() -> List[str]:
 
 def get_remote_last_modified(url: str) -> datetime:
     req = urllib.request.Request(url, method="HEAD")
-    with urllib.request.urlopen(req) as response:
+    with urllib.request.urlopen(req, timeout=NETWORK_TIMEOUT) as response:
         last_mod = response.headers.get("Last-Modified")
         if not last_mod:
             return datetime.fromtimestamp(0)
@@ -85,7 +88,7 @@ def download_file(filename: str) -> None:
     logging.info("Baixando %s", filename)
 
     try:
-        with urllib.request.urlopen(remote_url) as response, open(local_path, "wb") as out_f:
+        with urllib.request.urlopen(remote_url, timeout=NETWORK_TIMEOUT) as response, open(local_path, "wb") as out_f:
             while True:
                 chunk = response.read(1024 * 1024)
                 if not chunk:

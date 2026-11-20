@@ -71,7 +71,7 @@ class TestQuotaReservation(unittest.IsolatedAsyncioTestCase):
         await self._job(input_text="A" * 150)
         resp = self._submeter()
         self.assertEqual(resp.status_code, 400)
-        self.assertIn("Cota de armazenamento excedida", resp.json()["detail"])
+        self.assertIn("Storage quota exceeded", resp.json()["detail"])
 
     async def test_job_ativo_reserva_saida_estimada(self):
         settings.USER_STORAGE_QUOTA = 100

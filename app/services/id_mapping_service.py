@@ -8,14 +8,33 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.sync_database import SyncSessionLocal
 from app.models.async_task import AsyncTask
 from app.services.task_status import atualizar_task
+from app.services.task_attempt import TentativaObsoleta
 from app.services.analysis_session import obter_sessao
+from app.core.references import leitura_de_referencias, publicacao_em_andamento
 
 logger = logging.getLogger(__name__)
 
 
-def _atualizar(task_id: str, **kwargs):
-    """Atualiza a task com a sessao deste modulo"""
-    atualizar_task(task_id, session_factory=SyncSessionLocal, **kwargs)
+def _atualizar(task_id: str, **kwargs) -> bool:
+    """Atualiza a task com a sessao deste modulo; False quando a tentativa perdeu a posse"""
+    return atualizar_task(task_id, session_factory=SyncSessionLocal, **kwargs)
+
+
+def _uniprot_for(cursor, origin_id: str) -> list:
+    if not origin_id:
+        return []
+    cursor.execute("SELECT uniprot_id FROM id_mapping WHERE target_id = ?", (origin_id,))
+    result = [r[0] for r in cursor.fetchall()]
+    if not result:
+        base = origin_id.split(".")[0]
+        if not base:
+            return []
+        cursor.execute(
+            "SELECT uniprot_id FROM id_mapping WHERE target_id = ? OR (target_id >= ? AND target_id < ?) ORDER BY target_id",
+            (base, base + ".", base + "/"),
+        )
+        result = [r[0] for r in cursor.fetchall()]
+    return result
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
@@ -75,60 +94,64 @@ def run_id_mapping(
     """Busca os IDs UniProt correspondentes no SQLite local"""
     session = obter_sessao(session_id, user_id=user_id)
     if not session:
-        _atualizar(task_id, status="error", error="Sessao expirada ou nao encontrada")
+        _atualizar(task_id, status="error", error="Session expired or not found")
         return
 
     df = session.sheets.get(sheet_name)
     if df is None:
-        _atualizar(task_id, status="error", error=f"Sheet '{sheet_name}' nao encontrada")
+        _atualizar(task_id, status="error", error=f"Sheet '{sheet_name}' not found")
+        return
+
+    if publicacao_em_andamento(os.path.dirname(DB_PATH)):
+        _atualizar(task_id, status="error", error="ID mapping database is being updated. Try again later.")
         return
 
     if not os.path.exists(DB_PATH):
-        _atualizar(task_id, status="error", error=f"Banco de IDs nao disponivel em {DB_PATH}")
+        logger.error(f"ID mapping database unavailable at {DB_PATH}")
+        _atualizar(task_id, status="error", error="ID mapping database unavailable")
         return
-
-    try:
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-    except Exception as e:
-        _atualizar(task_id, status="error", error=f"Erro ao conectar ao banco de IDs: {e}")
-        return
-
-    _atualizar(task_id, status="running")
 
     uniprot_ids = []
+    cache = {}
     total = len(df)
-    
-    try:
-        for i, row in df.iterrows():
-            origin_id = str(row[col_origin]).strip()
-            
-            # Busca exata (target_id = origin_id)
-            cursor.execute("SELECT uniprot_id FROM id_mapping WHERE target_id = ?", (origin_id,))
-            result = [r[0] for r in cursor.fetchall()]
 
-            # Tentar base id sem versão (e.g. NP_123456.1 -> NP_123456) caso não ache com a versão
-            if not result and "." in origin_id:
-                base_id = origin_id.split(".")[0]
-                cursor.execute("SELECT uniprot_id FROM id_mapping WHERE target_id = ?", (base_id,))
-                result = [r[0] for r in cursor.fetchall()]
+    with leitura_de_referencias(os.path.dirname(DB_PATH)):
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            cursor = conn.cursor()
+        except Exception as e:
+            logger.error(f"Error connecting to ID mapping database: {e}", exc_info=True)
+            _atualizar(task_id, status="error", error="Error connecting to ID mapping database")
+            return
 
-            # Todos os UniProt distintos do accession, na ordem de aparicao
-            distintos = list(dict.fromkeys(u for u in result if u))
-            uniprot_ids.append("|".join(distintos) if distintos else "Not Found")
+        try:
+            if not _atualizar(task_id, status="running"):
+                logger.info(f"ID Mapping task {task_id} cancelada antes de iniciar")
+                return
+            for i, value in enumerate(df[col_origin]):
+                # Cancelamento conferido junto com o progresso, a cada 1000 linhas
+                if i % 1000 == 0 and i and not _atualizar(task_id, progress=i):
+                    logger.info(f"ID Mapping task {task_id} interrompida por cancelamento na linha {i}")
+                    return
 
-            # Atualiza o progresso a cada 1000 linhas
-            if i % 1000 == 0:
-                _atualizar(task_id, progress=len(uniprot_ids))
+                key = str(value).strip()
+                mapped = cache.get(key)
+                if mapped is None:
+                    distintos = list(dict.fromkeys(u for u in _uniprot_for(cursor, key) if u))
+                    mapped = "|".join(distintos) if distintos else "Not Found"
+                    cache[key] = mapped
+                uniprot_ids.append(mapped)
 
-        df = df.copy()
-        df["UniProt_ID"] = uniprot_ids
-        session.sheets[sheet_name] = df
+            df = df.copy()
+            df["UniProt_ID"] = uniprot_ids
+            session.sheets[sheet_name] = df
 
-        _atualizar(task_id, status="done", progress=total)
-        logger.info(f"ID Mapping task {task_id} concluida — {total} linhas processadas")
-    except Exception as e:
-        logger.error(f"Erro no mapeamento: {e}", exc_info=True)
-        _atualizar(task_id, status="error", error=str(e))
-    finally:
-        conn.close()
+            _atualizar(task_id, status="done", progress=total)
+            logger.info(f"ID Mapping task {task_id} concluida — {total} linhas processadas")
+        except TentativaObsoleta as e:
+            logger.info(f"ID Mapping task {task_id}: resultado descartado, {e}")
+        except Exception as e:
+            logger.error(f"Erro no mapeamento: {e}", exc_info=True)
+            _atualizar(task_id, status="error", error="Error during ID mapping")
+        finally:
+            conn.close()

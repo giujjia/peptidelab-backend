@@ -5,7 +5,6 @@ import io
 from unittest.mock import patch
 from fastapi.testclient import TestClient
 from app.main import app
-from app.core.rate_limiter import limites_memoria
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -21,7 +20,6 @@ class TestSprintF2(unittest.TestCase):
 
     def setUp(self):
         self.client = TestClient(app)
-        limites_memoria.clear()
         # Define TEST_STORAGE_PATH temporário
         self.old_storage_path = os.environ.get("TEST_STORAGE_PATH")
         os.environ["TEST_STORAGE_PATH"] = "/tmp/peptidelab_test_storage"

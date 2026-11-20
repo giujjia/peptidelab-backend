@@ -49,7 +49,7 @@ class TestSprintF1(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
-        self.assertEqual(data["message"], "Se houver uma conta associada a este e-mail, enviaremos as instruções de redefinição.")
+        self.assertEqual(data["message"], "If an account exists for this email, reset instructions will be sent.")
         self.assertNotIn("token", data)
 
         # 2. Tentar usar token inexistente para redefinir senha deve falhar
@@ -58,7 +58,7 @@ class TestSprintF1(unittest.IsolatedAsyncioTestCase):
             json={"token": "fake_token_123", "new_password": "senha_segura_123"}
         )
         self.assertEqual(reset_resp.status_code, 400)
-        self.assertIn("Token invalido ou expirado", reset_resp.json()["detail"])
+        self.assertIn("Invalid or expired token", reset_resp.json()["detail"])
 
     @patch("app.api.routes.auth.enviar_email_verificacao")
     async def test_session_ownership_cross_access(self, _mock_email):
@@ -113,7 +113,7 @@ class TestSprintF1(unittest.IsolatedAsyncioTestCase):
         # 5. Usuário B deve receber 404 ao tentar acessar a sessão do Usuário A
         get_cross = self.client.get(f"/api/v1/analysis/sheet/{session_id}/sheet1", headers=headers_b)
         self.assertEqual(get_cross.status_code, 404)
-        self.assertEqual(get_cross.json()["detail"], "Sessao nao encontrada")
+        self.assertEqual(get_cross.json()["detail"], "Session not found")
 
         # 6. Usuário B deve receber 404 ao tentar deletar a sessão do Usuário A
         del_cross = self.client.delete(f"/api/v1/analysis/session/{session_id}", headers=headers_b)

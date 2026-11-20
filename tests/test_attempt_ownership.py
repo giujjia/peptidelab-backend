@@ -269,13 +269,13 @@ class TestVersaoAba(unittest.TestCase):
         client = TestClient(app)
         sessao = analysis_session.criar_sessao({"data": pd.DataFrame({"acc": ["NP_1"]})})
 
-        async def consulta_lenta(valor):
+        def consulta_lenta(valores):
             # Outra requisicao altera a aba enquanto os genes sao consultados
             outra = analysis_session.obter_sessao(sessao.session_id)
             outra.sheets["data"] = outra.sheets["data"].assign(Nota="editada")
-            return "GA"
+            return {v: "GA" for v in valores}
 
-        with mock.patch("app.api.routes.analysis.locci_to_gene_symbols", side_effect=consulta_lenta):
+        with mock.patch("app.api.routes.analysis.lookup_gene_symbols_batch", side_effect=consulta_lenta):
             resp = client.post("/api/v1/analysis/add-genes",
                                json={"session_id": sessao.session_id, "sheet_name": "data", "target_column": "acc"})
         self.assertEqual(resp.status_code, 409, resp.text)

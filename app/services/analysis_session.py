@@ -25,11 +25,17 @@ SESSION_TTL = 1800
 TASK_RETENTION = 24 * 3600
 
 class DiskSheetsCache(collections.abc.MutableMapping):
-    def __init__(self, db_path: str, criar: bool = True):
-        from app.services.session_store import SessionStore
-        self.store = SessionStore(db_path, criar)
+    def __init__(self, db_path: str, criar: bool = True, store=None):
+        if store is None:
+            from app.services.session_store import SessionStore
+            store = SessionStore(db_path, criar)
+        self.store = store
         # Versao de cada aba lida por este objeto, usada para detectar escrita concorrente
         self._versoes_lidas: Dict[str, int] = {}
+
+    def __contains__(self, key) -> bool:
+        # Existencia pelo mapeamento, sem carregar a aba inteira
+        return isinstance(key, str) and self.store.versao_aba(key) is not None
 
     def __getitem__(self, key: str):
         df, versao = self.store.ler_aba_versionada(key)
@@ -92,7 +98,7 @@ class AnalysisSession:
         self.session_id = session_id
         self.db_path = db_path
         self.store = SessionStore(db_path, criar)
-        self.sheets = DiskSheetsCache(db_path, criar)
+        self.sheets = DiskSheetsCache(db_path, criar, store=self.store)
 
     def _read_metadata(self, key: str, default: Any = None) -> Any:
         return self.store.ler_metadata(key, default)
@@ -175,10 +181,14 @@ class AnalysisSession:
     def get_sheet_data(self, sheet_name: str, page: int = 1, page_size: int = 50, search: Optional[str] = None) -> Dict[str, Any]:
         """Retorna dados paginados de uma sheet com suporte a busca"""
         ocultas = self.hidden_columns.get(sheet_name, [])
-        resultado = self.store.obter_pagina_aba(sheet_name, page, page_size, ocultas, search=search)
-        if "error" in resultado:
-            return resultado
-        return resultado
+        return self.store.obter_pagina_aba(sheet_name, page, page_size, ocultas, search=search)
+
+    def sheet_summary(self, sheet_name: str) -> Optional[Dict[str, Any]]:
+        """Colunas e total de linhas sem carregar a aba inteira; None se ela nao existir"""
+        first_page = self.store.obter_pagina_aba(sheet_name, page=1, page_size=1)
+        if "error" in first_page:
+            return None
+        return {"columns": first_page["all_columns"], "row_count": first_page["total_rows"]}
 
 def detectar_colunas(sheets: Dict[str, pd.DataFrame]) -> Dict[str, Dict[str, Optional[str]]]:
     """Auto-detecta colunas chave em cada sheet"""
@@ -231,7 +241,7 @@ def criar_sessao(sheets: Dict[str, pd.DataFrame], user_id: Optional[str] = None)
     session_id = str(uuid.uuid4())
     db_path = _caminho_sessao(session_id)
     if db_path is None:
-        raise ValueError("Caminho de sessao invalido")
+        raise ValueError("Invalid session path")
     session = AnalysisSession(session_id, db_path, criar=True)
     # Salva os dataframes e metadata iniciais
     for name, df in sheets.items():

@@ -8,9 +8,29 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.sync_database import SyncSessionLocal
 from app.models.async_task import AsyncTask
 from app.services.task_status import atualizar_task
+from app.services.task_attempt import TentativaObsoleta
 from app.services.analysis_session import obter_sessao
 
 logger = logging.getLogger(__name__)
+
+
+def _session_volume_error(session, extra_rows: int, extra_cells: int) -> Optional[str]:
+    existing_rows = 0
+    existing_cells = 0
+    for name in session.sheets.keys():
+        summary = session.sheet_summary(name)
+        if summary:
+            r = summary["row_count"]
+            existing_rows += r
+            existing_cells += r * len(summary["columns"])
+    total_rows = existing_rows + extra_rows
+    total_cells = existing_cells + extra_cells
+    if total_rows > settings.ANALYSIS_MAX_ROWS or total_cells > settings.ANALYSIS_MAX_CELLS:
+        return (
+            f"Result would exceed session limit ({total_rows} rows, {total_cells} cells). "
+            f"Maximum: {settings.ANALYSIS_MAX_ROWS} rows and {settings.ANALYSIS_MAX_CELLS} cells."
+        )
+    return None
 
 
 def _atualizar(task_id: str, **kwargs):
@@ -97,24 +117,24 @@ def run_compare(
     """Realiza a interseção entre duas planilhas em background"""
     session = obter_sessao(session_id, user_id=user_id)
     if not session:
-        _atualizar(task_id, status="error", error="Sessao expirada ou nao encontrada")
+        _atualizar(task_id, status="error", error="Session expired or not found")
         return
 
     df_a = session.sheets.get(sheet_a)
     df_b = session.sheets.get(sheet_b)
 
     if df_a is None:
-        _atualizar(task_id, status="error", error=f"Sheet '{sheet_a}' nao encontrada")
+        _atualizar(task_id, status="error", error=f"Sheet '{sheet_a}' not found")
         return
     if df_b is None:
-        _atualizar(task_id, status="error", error=f"Sheet '{sheet_b}' nao encontrada")
+        _atualizar(task_id, status="error", error=f"Sheet '{sheet_b}' not found")
         return
 
     if col_key not in df_a.columns:
-        _atualizar(task_id, status="error", error=f"Coluna '{col_key}' nao encontrada em '{sheet_a}'")
+        _atualizar(task_id, status="error", error=f"Column '{col_key}' not found in '{sheet_a}'")
         return
     if col_key not in df_b.columns:
-        _atualizar(task_id, status="error", error=f"Coluna '{col_key}' nao encontrada em '{sheet_b}'")
+        _atualizar(task_id, status="error", error=f"Column '{col_key}' not found in '{sheet_b}'")
         return
 
     # Cruzamento por chave multiplica as linhas repetidas; o volume previsto e conferido antes
@@ -140,14 +160,21 @@ def run_compare(
             suffixes=(sufixo_a, sufixo_b)
         )
 
+        err_vol = _session_volume_error(session, len(df_resultado), df_resultado.size)
+        if err_vol:
+            _atualizar(task_id, status="error", error=err_vol)
+            return
+
         nome_base = f"intersect_{sheet_a}_{sheet_b}"
         nome_aba = session.sheets.criar_aba_livre(nome_base, df_resultado)
 
         _atualizar(task_id, status="done", nova_aba=nome_aba)
         logger.info(f"Compare task {task_id} concluida — {len(df_resultado)} linhas na intersecao")
+    except TentativaObsoleta as e:
+        logger.info(f"Compare task {task_id}: resultado descartado, {e}")
     except Exception as e:
         logger.error(f"Erro no compare: {e}", exc_info=True)
-        _atualizar(task_id, status="error", error=str(e))
+        _atualizar(task_id, status="error", error="Error during dataset comparison")
 
 async def criar_crossval_task(
     db: AsyncSession,
@@ -203,32 +230,32 @@ def run_cross_validate(
     """Realiza a validacao cruzada entre duas planilhas com left join na b"""
     session = obter_sessao(session_id, user_id=user_id)
     if not session:
-        _atualizar(task_id, status="error", error="Sessao expirada ou nao encontrada")
+        _atualizar(task_id, status="error", error="Session expired or not found")
         return
 
     df_a = session.sheets.get(sheet_a)
     df_b = session.sheets.get(sheet_b)
 
     if df_a is None:
-        _atualizar(task_id, status="error", error=f"Sheet '{sheet_a}' nao encontrada")
+        _atualizar(task_id, status="error", error=f"Sheet '{sheet_a}' not found")
         return
     if df_b is None:
-        _atualizar(task_id, status="error", error=f"Sheet '{sheet_b}' nao encontrada")
+        _atualizar(task_id, status="error", error=f"Sheet '{sheet_b}' not found")
         return
 
     for key in join_keys:
         if key not in df_a.columns:
-            _atualizar(task_id, status="error", error=f"Join key '{key}' nao encontrada em '{sheet_a}'")
+            _atualizar(task_id, status="error", error=f"Join key '{key}' not found in '{sheet_a}'")
             return
         if key not in df_b.columns:
-            _atualizar(task_id, status="error", error=f"Join key '{key}' nao encontrada em '{sheet_b}'")
+            _atualizar(task_id, status="error", error=f"Join key '{key}' not found in '{sheet_b}'")
             return
 
     if score_col_a not in df_a.columns:
-        _atualizar(task_id, status="error", error=f"Coluna de score '{score_col_a}' nao encontrada em '{sheet_a}'")
+        _atualizar(task_id, status="error", error=f"Score column '{score_col_a}' not found in '{sheet_a}'")
         return
     if score_col_b not in df_b.columns:
-        _atualizar(task_id, status="error", error=f"Coluna de score '{score_col_b}' nao encontrada em '{sheet_b}'")
+        _atualizar(task_id, status="error", error=f"Score column '{score_col_b}' not found in '{sheet_b}'")
         return
 
     try:
@@ -273,7 +300,7 @@ def run_cross_validate(
 
         # Espectro sem referencia em R1 segue a regra anterior (referencia 0), agora explicitada
         tem_ref = df_resultado[actual_score_a].notna()
-        df_resultado["Reference_Status"] = tem_ref.map({True: "com_referencia", False: "sem_referencia"})
+        df_resultado["Reference_Status"] = tem_ref.map({True: "with_reference", False: "without_reference"})
         score_ref = df_resultado[actual_score_a].fillna(0)
 
         # Metricas exploratorias; razao e ganho ficam vazios sem referencia ou com referencia zero
@@ -399,11 +426,18 @@ def run_cross_validate(
                         mapping_snp = mapear_multiplas_origens(session.dbpepmutref, seq_col_db, snp_col_db)
                         df_filtrado["SNP_ID_Mapped"] = df_filtrado[seq_col_res].map(mapping_snp)
 
+        err_vol = _session_volume_error(session, len(df_filtrado), df_filtrado.size)
+        if err_vol:
+            _atualizar(task_id, status="error", error=err_vol)
+            return
+
         nome_base = f"crossval_{sheet_b}"
         nome_aba = session.sheets.criar_aba_livre(nome_base, df_filtrado)
 
         _atualizar(task_id, status="done", nova_aba=nome_aba)
         logger.info(f"CrossVal task {task_id} concluida — {len(df_filtrado)} linhas validadas")
+    except TentativaObsoleta as e:
+        logger.info(f"CrossVal task {task_id}: resultado descartado, {e}")
     except Exception as e:
         logger.error(f"Erro no crossval: {e}", exc_info=True)
-        _atualizar(task_id, status="error", error=str(e))
+        _atualizar(task_id, status="error", error="Error during cross-validation")

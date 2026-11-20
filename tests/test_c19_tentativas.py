@@ -40,7 +40,7 @@ class TestPayloadInvalidoPorTentativa:
         with SyncSessionLocal() as db:
             task = db.get(AsyncTask, tid)
             assert task.status == "error"
-            assert task.error.startswith("Erro no payload")
+            assert task.error.startswith("Payload error")
 
 
 class TestEmailDeTaskCancelada:

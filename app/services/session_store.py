@@ -19,16 +19,20 @@ class SessionStore:
         if self.criar:
             # garante existencia da pasta destino
             os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
-            return sqlite3.connect(self.db_path)
-        return sqlite3.connect(f"file:{self.db_path}?mode=rw", uri=True)
+            return sqlite3.connect(self.db_path, timeout=30.0)
+        return sqlite3.connect(f"file:{self.db_path}?mode=rw", uri=True, timeout=30.0)
 
     def ler_metadata(self, key: str, default: Any = None) -> Any:
         conexao = self.obter_conexao()
         try:
             cursor = conexao.cursor()
-            cursor.execute("CREATE TABLE IF NOT EXISTS _metadata (key TEXT PRIMARY KEY, val TEXT)")
-            conexao.commit()
-            cursor.execute("SELECT val FROM _metadata WHERE key=?", (key,))
+            if self.criar:
+                cursor.execute("CREATE TABLE IF NOT EXISTS _metadata (key TEXT PRIMARY KEY, val TEXT)")
+                conexao.commit()
+            try:
+                cursor.execute("SELECT val FROM _metadata WHERE key=?", (key,))
+            except sqlite3.OperationalError:
+                return default
             linha = cursor.fetchone()
             if linha:
                 return json.loads(linha[0])
@@ -86,10 +90,10 @@ class SessionStore:
                 atual = mapeamento["original_to_safe"].get(chave)
                 versao_atual = atual.get("version", 0) if atual else None
                 if somente_nova and atual:
-                    raise SheetVersionConflict(f"Aba '{original_name}' ja existe")
+                    raise SheetVersionConflict(f"Sheet '{original_name}' already exists")
                 if versao_esperada is not None and versao_esperada != versao_atual:
                     raise SheetVersionConflict(
-                        f"Aba '{original_name}' mudou durante a operacao (versao {versao_atual}, esperada {versao_esperada})"
+                        f"Sheet '{original_name}' changed during the operation (version {versao_atual}, expected {versao_esperada})"
                     )
                 if atual:
                     tabela_segura = atual["safe_table"]
@@ -201,15 +205,21 @@ class SessionStore:
             colunas_ocultas = []
         chave = original_name.lower()
         conexao = self.obter_conexao()
-        conexao.isolation_level = None
-        conexao.execute("BEGIN")
+        in_tx = False
         try:
+            conexao.isolation_level = None
+            conexao.execute("BEGIN")
+            in_tx = True
             mapeamento = self._mapeamento_em(conexao.cursor())
             if chave not in mapeamento["original_to_safe"]:
-                return {"error": f"Sheet '{original_name}' nao encontrada"}
+                return {"error": f"Sheet '{original_name}' not found"}
             return self._pagina(conexao, original_name, mapeamento, page, page_size, colunas_ocultas, search)
         finally:
-            conexao.execute("COMMIT")
+            if in_tx:
+                try:
+                    conexao.execute("COMMIT")
+                except sqlite3.Error:
+                    pass
             conexao.close()
 
     def _pagina(self, conexao, original_name, mapeamento, page, page_size, colunas_ocultas, search) -> Dict[str, Any]:
@@ -223,9 +233,11 @@ class SessionStore:
         where_clause = ""
         where_params = []
         if search and colunas_visiveis:
-            clausulas = [f'CAST("{mapa_colunas[c]}" AS TEXT) LIKE ?' for c in colunas_visiveis]
+            # Busca literal: % e _ digitados pelo usuario nao viram curinga
+            term = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clausulas = [f'CAST("{mapa_colunas[c]}" AS TEXT) LIKE ? ESCAPE \'\\\'' for c in colunas_visiveis]
             where_clause = f" WHERE ({' OR '.join(clausulas)})"
-            where_params = [f"%{search}%"] * len(colunas_visiveis)
+            where_params = [f"%{term}%"] * len(colunas_visiveis)
 
         cursor = conexao.cursor()
         cursor.execute(f'SELECT count(*) FROM "{tabela_segura}"{where_clause}', where_params)

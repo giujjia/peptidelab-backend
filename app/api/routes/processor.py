@@ -3,9 +3,9 @@ import uuid
 import shutil
 import zipfile
 import logging
-from typing import Optional, Dict, Any
+from typing import Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse
 from app.core.rate_limiter import rate_limiter
 from starlette.concurrency import run_in_threadpool
 
@@ -49,16 +49,6 @@ def cleanup_temp_dir(path: str) -> None:
     except Exception as e:
         logger.error(f"Erro ao limpar pasta efêmera {path}: {e}")
 
-@router.get("/example-file", status_code=200)
-async def download_processor_example_file():
-    """Endpoint legado para download do exemplo missense/peptide."""
-    path = os.path.join(EXAMPLES_DIR, "peptide_processor_example.tsv")
-    if not os.path.exists(path):
-        path = os.path.join(EXAMPLES_DIR, "missense_example.tsv")
-    if not os.path.exists(path):
-        raise HTTPException(status_code=404, detail="Arquivo de exemplo não encontrado no servidor")
-    return FileResponse(path, media_type="text/tab-separated-values", filename="peptide_processor_example.tsv")
-
 @router.get("/examples", status_code=200)
 async def list_available_examples() -> Dict[str, Any]:
     """Retorna o catálogo de exemplos disponíveis para todos os módulos do PeptideLab."""
@@ -84,13 +74,13 @@ async def get_example(
     if mutation_type not in EXAMPLE_MAP:
         raise HTTPException(
             status_code=404, 
-            detail=f"Tipo de exemplo '{mutation_type}' não encontrado. Tipos disponíveis: {list(EXAMPLE_MAP.keys())}"
+            detail=f"Example type '{mutation_type}' not found. Available types: {list(EXAMPLE_MAP.keys())}"
         )
     
     meta = EXAMPLE_MAP[mutation_type]
     file_path = os.path.join(EXAMPLES_DIR, meta["file"])
     if not os.path.exists(file_path):
-        raise HTTPException(status_code=404, detail="Arquivo de exemplo não encontrado")
+        raise HTTPException(status_code=404, detail="Example file not found")
 
     if download or meta["file"].endswith(".xlsx"):
         return FileResponse(file_path, media_type=meta["media_type"], filename=meta["file"])
@@ -116,14 +106,14 @@ async def run_ephemeral_example(
     - Gera ZIP de saída e agenda exclusão imediata dos temporários.
     """
     if mutation_type not in EXAMPLE_MAP or EXAMPLE_MAP[mutation_type]["type"] is None:
-        raise HTTPException(status_code=400, detail=f"Exemplo '{mutation_type}' não suporta execução direta.")
+        raise HTTPException(status_code=400, detail=f"Example '{mutation_type}' does not support direct execution.")
 
     if publicacao_em_andamento():
         raise HTTPException(status_code=503, detail="Reference data is being updated. Try again in a minute.")
     meta = EXAMPLE_MAP[mutation_type]
     file_path = os.path.join(EXAMPLES_DIR, meta["file"])
     if not os.path.exists(file_path):
-        raise HTTPException(status_code=404, detail="Arquivo de exemplo base não encontrado")
+        raise HTTPException(status_code=404, detail="Base example file not found")
 
     request_uuid = str(uuid.uuid4())
     base_storage = os.environ.get("TEST_STORAGE_PATH", os.path.join(PROJECT_ROOT, "storage"))
@@ -135,8 +125,9 @@ async def run_ephemeral_example(
     try:
         os.makedirs(temp_dir, exist_ok=True)
         shutil.copyfile(file_path, input_file)
-        await run_in_threadpool(dispatch.executar, meta["type"], input_file, base_out,
-                                dispatch.processadores_de(globals()), REF_NP, REF_NM, NM_CDS)
+        with dispatch.sync_processor_slot():
+            await run_in_threadpool(dispatch.executar, meta["type"], input_file, base_out,
+                                    dispatch.processadores_de(globals()), REF_NP, REF_NM, NM_CDS)
 
         zip_path = os.path.join(temp_dir, f"peptidelab_example_{mutation_type}.zip")
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
@@ -147,7 +138,7 @@ async def run_ephemeral_example(
                         z.write(fp, arcname=file_name)
 
         if not os.path.exists(zip_path) or os.path.getsize(zip_path) == 0:
-            raise ValueError("Falha ao gerar arquivo ZIP de resultados do exemplo")
+            raise ValueError("Failed to generate example results ZIP file")
 
         background_tasks.add_task(cleanup_temp_dir, temp_dir)
 
@@ -156,8 +147,13 @@ async def run_ephemeral_example(
             media_type="application/zip",
             filename=f"peptidelab_example_{mutation_type}.zip"
         )
+    except HTTPException:
+        if os.path.exists(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
     except Exception as e:
         if os.path.exists(temp_dir):
             shutil.rmtree(temp_dir, ignore_errors=True)
         logger.error(f"Erro ao rodar exemplo efêmero de {mutation_type}: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Erro ao processar exemplo: {str(e)}")
+        # Detalhe so no log: a mensagem da excecao traz caminhos internos
+        raise HTTPException(status_code=500, detail="Processing failed on the server. Try again later.")

@@ -1,6 +1,7 @@
 import os
 import shutil
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import select, delete, update, or_, func
 from app.core.sync_database import SyncSessionLocal
@@ -14,6 +15,7 @@ from app.services.analysis_session import limpar_sessoes_expiradas
 from app.services.job_lifecycle import JobLifecycleService, get_cleanup_service
 from app.models.email_log import EmailLog
 from app.models.email_rate_limit import EmailRateLimit
+from app.models.rate_limit_counter import RateLimitCounter
 from app.services.email_usage_service import gerar_hash_email
 
 logger = logging.getLogger(__name__)
@@ -35,7 +37,7 @@ def _liberar_parados(db, model, ativo, pendente, falho, campo_erro, limite):
         if item.attempts < item.max_attempts:
             valores = {"status": pendente, "started_at": None, "heartbeat_at": None}
         else:
-            valores = {"status": falho, campo_erro: "Heartbeat expirado / Excesso de tentativas do worker",
+            valores = {"status": falho, campo_erro: "Heartbeat expired / Worker max attempts exceeded",
                        "finished_at": datetime.now(timezone.utc)}
         res = db.execute(update(model).where(*cond).values(**valores))
         if res.rowcount != 1:
@@ -230,6 +232,7 @@ def run_purge_expired_records(task_days: int = 60):
         resets = db.execute(delete(PasswordReset).where(or_(
             PasswordReset.expires_at < limite_auth, PasswordReset.used_at < limite_auth))).rowcount
         limites = db.execute(delete(EmailRateLimit).where(EmailRateLimit.expires_at < agora)).rowcount
+        rate_limits = db.execute(delete(RateLimitCounter).where(RateLimitCounter.reset_at <= time.time())).rowcount
         logs = db.execute(delete(EmailLog).where(
             EmailLog.created_at < agora - timedelta(days=RETENCAO_EMAIL_LOG_DIAS))).rowcount
         # Tarefa ativa nunca e removida; terminadas seguem a retencao dos Jobs
@@ -239,7 +242,7 @@ def run_purge_expired_records(task_days: int = 60):
         )).rowcount
         db.commit()
     logger.info(f"Maintenance Records Purge: sessoes={sessoes} verificacoes={verificacoes} resets={resets} "
-                f"limites={limites} email_logs={logs} tarefas={tarefas}")
+                f"limites={limites} rate_limits={rate_limits} email_logs={logs} tarefas={tarefas}")
 
 
 def cleanup_orphan_outputs():

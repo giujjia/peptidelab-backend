@@ -8,6 +8,9 @@ import urllib.request
 from datetime import datetime
 from typing import List
 
+# Conexao parada nao trava o setup para sempre; o download continua enquanto chegam dados
+NETWORK_TIMEOUT = 120
+
 BASE_URL = "https://ftp.ncbi.nlm.nih.gov/refseq/H_sapiens/mRNA_Prot/"
 PADRAO_RNA = re.compile(r"human\.\d+\.rna\.fna\.gz")
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -32,7 +35,7 @@ def configurar_logging() -> None:
 def listar_arquivos_rna() -> List[str]:
     logging.info("Consultando índice FTP em %s", BASE_URL)
 
-    with urllib.request.urlopen(BASE_URL) as resposta:
+    with urllib.request.urlopen(BASE_URL, timeout=NETWORK_TIMEOUT) as resposta:
         html = resposta.read().decode("utf-8", errors="replace")
 
     arquivos = PADRAO_RNA.findall(html)
@@ -51,7 +54,7 @@ def listar_arquivos_rna() -> List[str]:
 def obter_last_modified_remoto(url: str) -> datetime:
     requisicao = urllib.request.Request(url, method="HEAD")
 
-    with urllib.request.urlopen(requisicao) as resposta:
+    with urllib.request.urlopen(requisicao, timeout=NETWORK_TIMEOUT) as resposta:
         last_modified = resposta.headers.get("Last-Modified")
 
     if not last_modified:
@@ -85,7 +88,7 @@ def baixar_se_necessario(nome_arquivo: str) -> str:
     logging.info("Baixando %s...", nome_arquivo)
 
     try:
-        with urllib.request.urlopen(url_remota) as resposta, open(caminho_local, "wb") as arquivo_saida:
+        with urllib.request.urlopen(url_remota, timeout=NETWORK_TIMEOUT) as resposta, open(caminho_local, "wb") as arquivo_saida:
             while True:
                 bloco = resposta.read(1024 * 1024)
                 if not bloco:

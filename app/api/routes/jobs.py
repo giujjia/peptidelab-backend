@@ -17,10 +17,10 @@ from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, text
 from typing import List, Optional
-from app.core.database import AsyncSessionLocal, get_db
+from app.core.database import get_db
 from app.auth.security import get_current_user_id
 from app.models.job import Job, JobStatus
-from app.schemas.job import JobResponse, JobCreate, MutationType
+from app.schemas.job import JobResponse, MutationType
 from app.services.storage import save_upload_file
 from app.services.job_summary import caminho_resumo, ler_resumo
 from app.processors import dispatch
@@ -31,6 +31,9 @@ import os
 import uuid
 import zipfile
 import io
+import logging
+
+logger = logging.getLogger(__name__)
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(SCRIPT_DIR)))
@@ -93,8 +96,8 @@ def _erro_cota() -> HTTPException:
     return HTTPException(
         status_code=400,
         detail=(
-            f"Cota de armazenamento excedida ({mb} MB). Por favor, exclua um job antigo para liberar espaço. "
-            f"Nota: Todos os arquivos de resultados são mantidos por até {settings.JOB_RETENTION_DAYS} dias."
+            f"Storage quota exceeded ({mb} MB). Please delete an old job to free up space. "
+            f"Note: All result files are kept for up to {settings.JOB_RETENTION_DAYS} days."
         ),
     )
 
@@ -160,7 +163,7 @@ async def create_job(
     if ativos.scalar_one() >= settings.JOBS_MAX_ACTIVE_USER:
         raise HTTPException(
             status_code=429,
-            detail=f"Limite de {settings.JOBS_MAX_ACTIVE_USER} jobs em andamento atingido. Aguarde a conclusao de um deles."
+            detail=f"Limit of {settings.JOBS_MAX_ACTIVE_USER} running jobs reached. Wait for one to finish."
         )
 
     usage = await get_user_storage_usage(user_id, db)
@@ -175,7 +178,7 @@ async def create_job(
             raise HTTPException(status_code=400, detail="Text input is required when input_mode is 'text'")
         lines = [l for l in input_text.strip().splitlines() if l.strip()]
         if len(lines) > 500:
-            raise HTTPException(status_code=400, detail="Limite de 500 linhas excedido para entrada de texto.")
+            raise HTTPException(status_code=400, detail="Limit of 500 lines exceeded for text input.")
         if usage + _custo_de_entrada(len(input_text.encode())) > settings.USER_STORAGE_QUOTA:
             raise _erro_cota()
     
@@ -229,14 +232,10 @@ async def list_jobs(
     resps = []
     for j in jobs:
         resp = JobResponse.model_validate(j)
-        size = 0
-        for path in [j.file_url, j.output_fasta_path, j.output_dbf_path, j.output_dbpepmutref_path, j.output_inframe_path, j.output_ext_path]:
-            if path and os.path.exists(path):
-                try:
-                    size += os.path.getsize(path)
-                except Exception:
-                    pass
-        resp.size_bytes = size
+        resp.size_bytes = sum(
+            _tamanho_arquivo(p)
+            for p in (j.file_url, j.output_fasta_path, j.output_dbf_path, j.output_dbpepmutref_path, j.output_inframe_path, j.output_ext_path)
+        )
         resps.append(resp)
     return resps
 
@@ -246,20 +245,7 @@ async def download_all_outputs_zip(
     user_id: uuid.UUID = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db)
 ):
-    try:
-        job_uuid = uuid.UUID(job_id)
-    except ValueError:
-        raise HTTPException(status_code=404, detail="Job not found or access denied")
-
-    result = await db.execute(
-        select(Job).where(Job.id == job_uuid, Job.user_id == user_id)
-    )
-    job = result.scalars().first()
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found or access denied")
-    
-    if job.status != JobStatus.COMPLETED:
-        raise HTTPException(status_code=400, detail="Job is not completed yet")
+    job = await _job_concluido_do_usuario(db, job_id, user_id)
         
     paths = [
         job.output_fasta_path,
@@ -276,13 +262,16 @@ async def download_all_outputs_zip(
     if not existing_paths:
         raise HTTPException(status_code=404, detail="No output files found")
 
-    zip_buffer = io.BytesIO()
-    with zipfile.ZipFile(zip_buffer, "a", zipfile.ZIP_DEFLATED, False) as zip_file:
-        for file_path in existing_paths:
-            filename = os.path.basename(file_path)
-            zip_file.write(file_path, arcname=filename)
-            
-    zip_buffer.seek(0)
+    def build_zip():
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
+            for file_path in existing_paths:
+                zip_file.write(file_path, arcname=os.path.basename(file_path))
+        buffer.seek(0)
+        return buffer
+
+    # Compressao fora do event loop
+    zip_buffer = await run_in_threadpool(build_zip)
     
     return StreamingResponse(
         zip_buffer, 
@@ -312,34 +301,18 @@ async def download_output(
     user_id: uuid.UUID = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db)
 ):
-    try:
-        job_uuid = uuid.UUID(job_id)
-    except ValueError:
-        raise HTTPException(status_code=404, detail="Job not found or access denied")
-
-    result = await db.execute(
-        select(Job).where(Job.id == job_uuid, Job.user_id == user_id)
-    )
-    job = result.scalars().first()
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found or access denied")
-    
-    if job.status != JobStatus.COMPLETED:
-        raise HTTPException(status_code=400, detail="Job is not completed yet")
+    job = await _job_concluido_do_usuario(db, job_id, user_id)
         
-    path = None
-    if file_type == "fasta":
-        path = job.output_fasta_path
-    elif file_type == "relation":
-        path = job.output_dbpepmutref_path
-    elif file_type == "dbf":
-        path = job.output_dbf_path
-    elif file_type == "inframe":
-        path = job.output_inframe_path
-    elif file_type == "ext":
-        path = job.output_ext_path
-    else:
+    output_map = {
+        "fasta": job.output_fasta_path,
+        "relation": job.output_dbpepmutref_path,
+        "dbf": job.output_dbf_path,
+        "inframe": job.output_inframe_path,
+        "ext": job.output_ext_path,
+    }
+    if file_type not in output_map:
         raise HTTPException(status_code=400, detail="Invalid file type. Use 'fasta', 'relation', 'dbf', 'inframe' or 'ext'")
+    path = output_map[file_type]
         
     if not path or not os.path.exists(path):
         raise HTTPException(status_code=404, detail="File not found on server")
@@ -358,8 +331,14 @@ async def delete_job(
     if not sucesso:
         if msg == MSG_EM_EXECUCAO:
             raise HTTPException(status_code=409, detail=msg)
-        raise HTTPException(status_code=400 if "Falha na exclusão" in msg else 404, detail=msg)
-    return {"message": msg, "details": {"removed": del_res.removed, "missing": del_res.missing}}
+        raise HTTPException(status_code=400 if "Failed to delete" in msg else 404, detail=msg)
+    return {
+        "message": msg,
+        "details": {
+            "removed": [os.path.basename(p) for p in del_res.removed],
+            "missing": [os.path.basename(p) for p in del_res.missing],
+        },
+    }
 
 
 @router.post("/guest", dependencies=[Depends(rate_limiter(limite=3, janela=60))])
@@ -380,6 +359,8 @@ async def guest_analysis(
     if input_mode == "text":
         if not input_text:
             raise HTTPException(status_code=400, detail="Text input is required when input_mode is 'text'")
+        if len(input_text.encode("utf-8")) > 100 * 1024:
+            raise HTTPException(status_code=400, detail="Text input exceeds the 100 KB limit for Guest Mode")
         muts = [line.strip() for line in input_text.strip().splitlines() if line.strip()]
         if len(muts) > 10:
             raise HTTPException(status_code=400, detail="Limit of 10 mutations exceeded for Guest Mode")
@@ -411,8 +392,9 @@ async def guest_analysis(
         base_out = os.path.join(guest_dir, "output")
 
         # 2. Executa processador correspondente assincronamente em threadpool
-        await run_in_threadpool(dispatch.executar, mutation_type, input_file, base_out,
-                                dispatch.processadores_de(globals()), REF_NP, REF_NM, NM_CDS)
+        with dispatch.sync_processor_slot():
+            await run_in_threadpool(dispatch.executar, mutation_type, input_file, base_out,
+                                    dispatch.processadores_de(globals()), REF_NP, REF_NM, NM_CDS)
 
         # 3. Compacta os arquivos de saída gerados no ZIP
         zip_path = os.path.join(guest_dir, "outputs.zip")
@@ -424,7 +406,7 @@ async def guest_analysis(
                         z.write(file_p, arcname=file_name)
 
         if not os.path.exists(zip_path) or os.path.getsize(zip_path) == 0:
-            raise ValueError("Falha ao gerar o arquivo ZIP de resultados")
+            raise ValueError("Failed to generate results ZIP file")
 
         # Agenda a limpeza do diretório
         background_tasks.add_task(cleanup_guest_dir, guest_dir)
@@ -435,10 +417,18 @@ async def guest_analysis(
             filename=f"peptidelab_guest_{request_uuid[:8]}.zip"
         )
 
+    except HTTPException:
+        if os.path.exists(guest_dir):
+            shutil.rmtree(guest_dir, ignore_errors=True)
+        raise
     except Exception as e:
         if os.path.exists(guest_dir):
             try:
                 shutil.rmtree(guest_dir)
             except Exception:
                 pass
-        raise HTTPException(status_code=400, detail=f"Erro no processamento bioinformatico: {str(e)}")
+        if isinstance(e, UnicodeDecodeError):
+            raise HTTPException(status_code=400, detail="The input must be a UTF-8 text file")
+        # Falha do servidor (referencias ausentes, disco): detalhe so no log
+        logger.error(f"Erro no processamento do visitante: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Processing failed on the server. Try again later.")

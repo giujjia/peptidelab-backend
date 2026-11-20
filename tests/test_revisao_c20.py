@@ -169,7 +169,7 @@ class TestJobComIdInvalido:
 
         sucesso, msg, _ = asyncio.run(executar())
         assert not sucesso
-        assert "não encontrado" in msg
+        assert "not found" in msg
 
 
 class TestUploadInterrompido:

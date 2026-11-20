@@ -110,11 +110,11 @@ class TestSprint3(unittest.IsolatedAsyncioTestCase):
 
         # Acessar rota com token valido
         headers = {"Authorization": f"Bearer {token}"}
-        response_route = self.client.get("/api/v1/protected", headers=headers)
+        response_route = self.client.get("/api/v1/jobs/", headers=headers)
         self.assertEqual(response_route.status_code, 200)
 
         # Acessar rota sem token
-        response_unauth = self.client.get("/api/v1/protected")
+        response_unauth = self.client.get("/api/v1/jobs/")
         self.assertEqual(response_unauth.status_code, 401)
 
     async def test_soft_delete_conta(self):
@@ -146,7 +146,7 @@ class TestSprint3(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(db_user.active_status)
 
         # Acesso subsequente deve falhar
-        response_retry = self.client.get("/api/v1/protected", headers=headers)
+        response_retry = self.client.get("/api/v1/jobs/", headers=headers)
         self.assertEqual(response_retry.status_code, 401)
 
     async def test_expurgo_fisico_celery(self):

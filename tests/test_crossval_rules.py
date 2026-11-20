@@ -63,8 +63,8 @@ class TestCrossvalRules(unittest.TestCase):
         df_a = pd.DataFrame({"Scan": [2], "Score": [0.5]})
         df_b = pd.DataFrame({"Scan": [1, 2], "Score": [0.9, 0.9]})
         res = self._rodar(df_a, df_b).set_index("Scan")
-        self.assertEqual(res.loc[1, "Reference_Status"], "sem_referencia")
-        self.assertEqual(res.loc[2, "Reference_Status"], "com_referencia")
+        self.assertEqual(res.loc[1, "Reference_Status"], "without_reference")
+        self.assertEqual(res.loc[2, "Reference_Status"], "with_reference")
         self.assertTrue(pd.isna(res.loc[1, "Score_Ratio"]) or res.loc[1, "Score_Ratio"] == "")
         self.assertNotEqual(res.loc[2, "Score_Ratio"], 0)
 

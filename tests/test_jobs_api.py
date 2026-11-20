@@ -46,7 +46,7 @@ class TestSprint2(unittest.IsolatedAsyncioTestCase):
         
         with self.assertRaises(ValueError) as ctx:
             await save_upload_file(mock_file)
-        self.assertIn("excede o limite maximo de 10MB", str(ctx.exception))
+        self.assertIn("exceeds the 10MB maximum limit", str(ctx.exception))
 
     async def test_upload_extensao_proibida(self):
         from app.services.storage import save_upload_file
@@ -58,7 +58,7 @@ class TestSprint2(unittest.IsolatedAsyncioTestCase):
         
         with self.assertRaises(ValueError) as ctx:
             await save_upload_file(mock_file)
-        self.assertIn("Extensao de arquivo nao permitida", str(ctx.exception))
+        self.assertIn("File extension not allowed", str(ctx.exception))
 
     async def test_upload_mime_invalido(self):
         from app.services.storage import save_upload_file
@@ -70,7 +70,7 @@ class TestSprint2(unittest.IsolatedAsyncioTestCase):
         
         with self.assertRaises(ValueError) as ctx:
             await save_upload_file(mock_file)
-        self.assertIn("Tipo MIME nao permitido", str(ctx.exception))
+        self.assertIn("MIME type not allowed", str(ctx.exception))
 
     async def test_rate_limiter_bloqueio(self):
         from app.core.rate_limiter import rate_limiter

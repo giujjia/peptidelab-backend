@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 import os
 import shutil
 import tempfile
@@ -47,9 +48,8 @@ class TestStorageMaintenance(unittest.TestCase):
         os.utime(old_guest, (old_time, old_time))
 
         import app.worker.maintenance as maint
-        maint.STORAGE_PATH = self.test_dir
-
-        cleanup_stale_guest_dirs()
+        with mock.patch.object(maint, "STORAGE_PATH", self.test_dir):
+            cleanup_stale_guest_dirs()
 
         self.assertTrue(os.path.exists(recent_guest))
         self.assertFalse(os.path.exists(old_guest))
@@ -57,8 +57,8 @@ class TestStorageMaintenance(unittest.TestCase):
     def test_check_storage_health(self):
         # Deve rodar sem levantar exceções
         import app.worker.maintenance as maint
-        maint.STORAGE_PATH = self.test_dir
-        check_storage_health_and_alert()
+        with mock.patch.object(maint, "STORAGE_PATH", self.test_dir):
+            check_storage_health_and_alert()
 
 if __name__ == "__main__":
     unittest.main()

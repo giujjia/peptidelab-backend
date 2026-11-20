@@ -6,7 +6,6 @@ from sqlalchemy import and_, update
 from app.core.sync_database import SyncSessionLocal
 from app.models.job import Job, JobStatus
 from app.models.async_task import AsyncTask
-from app.schemas.job import MutationType
 from app.processors.missense import process_missense
 from app.processors.indel import process_indel
 from app.processors.frameshift import process_frameshift
@@ -82,7 +81,7 @@ def run_job_by_id(job_id, attempt=None):
             input_file = file_url
 
         if not input_file or not os.path.exists(input_file):
-            raise FileNotFoundError(f"Input nao encontrado: {input_file}")
+            raise FileNotFoundError("Input file not found")
 
         base = os.path.join(base_storage, "outputs", prefixo)
         os.makedirs(os.path.dirname(base), exist_ok=True)
@@ -99,10 +98,18 @@ def run_job_by_id(job_id, attempt=None):
         status = JobStatus.COMPLETED
         logger.info(f"Job {job_id} processado com sucesso em memoria")
 
+    except FileNotFoundError as e:
+        logger.error(f"Erro no processamento do Job {job_id}: {e}", exc_info=True)
+        status = JobStatus.FAILED
+        error_message = "Input file not found"
+    except UnicodeDecodeError as e:
+        logger.error(f"Erro de codificacao no Job {job_id}: {e}")
+        status = JobStatus.FAILED
+        error_message = "Input file must be UTF-8 text"
     except Exception as e:
         logger.error(f"Erro no processamento do Job {job_id}: {e}", exc_info=True)
         status = JobStatus.FAILED
-        error_message = str(e)
+        error_message = "Job processing failed on the server"
     finally:
         if temp_input_file and os.path.exists(temp_input_file):
             try:
@@ -188,7 +195,7 @@ def _executar_async_task(task_id: str, attempt):
                 if attempt is not None:
                     dona = and_(dona, AsyncTask.attempts == attempt, AsyncTask.status == "running")
                 res = db.execute(update(AsyncTask).where(dona).values(
-                    status="error", error=f"Erro no payload: {e}", finished_at=datetime.now(timezone.utc)
+                    status="error", error="Payload error: invalid task payload", finished_at=datetime.now(timezone.utc)
                 ))
                 db.commit()
                 if res.rowcount != 1:
@@ -244,7 +251,7 @@ def _executar_async_task(task_id: str, attempt):
                 user_id=user_id,
             )
         else:
-            raise ValueError(f"Task type desconhecido: {task_type}")
+            raise ValueError(f"Unknown task type: {task_type}")
             
     except TentativaObsoleta as e:
         logger.warning(f"AsyncTask {task_id}: {e}")
@@ -265,8 +272,9 @@ def _executar_async_task(task_id: str, attempt):
                 db.commit()
                 return
             logger.error(f"AsyncTask {task_id} encerrada como error definitivo ({task.attempts}/{task.max_attempts}).")
+            safe_err = "Sheet changed during task execution. Reload and try again." if isinstance(e, SheetVersionConflict) else "Task execution failed on the server"
             res = db.execute(update(AsyncTask).where(dona).values(
-                status="error", error=str(e), finished_at=datetime.now(timezone.utc)
+                status="error", error=safe_err, finished_at=datetime.now(timezone.utc)
             ))
             db.commit()
             if res.rowcount != 1:
@@ -276,7 +284,7 @@ def _executar_async_task(task_id: str, attempt):
         from app.services.esm_service import _registrar_metricas_finais, despachar_notificacao_task
         # Status ja e error, entao a metrica final e gravada sem exigir posse de running
         limpar_tentativa()
-        _registrar_metricas_finais(task_id, status="error", error=str(e))
+        _registrar_metricas_finais(task_id, status="error", error=safe_err)
         if payload_data.get("notify_email") and payload_data.get("user_email"):
             despachar_notificacao_task(
                 task_id=task_id,

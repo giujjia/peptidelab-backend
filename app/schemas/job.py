@@ -11,12 +11,6 @@ class MutationType(str, Enum):
     frameshift = "frameshift"
     stoploss = "stoploss"
 
-class JobCreate(BaseModel):
-    mutation_type: MutationType
-    input_mode: str
-    input_text: Optional[str] = None
-    file_url: Optional[str] = None
-
 class JobResponse(BaseModel):
     id: UUID
     user_id: UUID

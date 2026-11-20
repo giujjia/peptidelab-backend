@@ -259,10 +259,10 @@ class TestSprint4Worker(unittest.TestCase):
             updated_task = db.get(AsyncTask, "task-stuck-2")
             
             self.assertEqual(updated_job.status, JobStatus.FAILED)
-            self.assertIn("Excesso de tentativas", updated_job.error_message)
+            self.assertIn("max attempts exceeded", updated_job.error_message)
             
             self.assertEqual(updated_task.status, "error")
-            self.assertIn("Excesso de tentativas", updated_task.error)
+            self.assertIn("max attempts exceeded", updated_task.error)
 
     @patch("app.worker.maintenance.SyncSessionLocal")
     def test_purge_deleted_accounts_with_related_records(self, mock_sync_session):
@@ -503,7 +503,7 @@ class TestSprint4Worker(unittest.TestCase):
         with self.SessionLocal() as db:
             updated_task = db.get(AsyncTask, "task-fatal-1")
             self.assertEqual(updated_task.status, "error")
-            self.assertIn("Falha irrecuperável", updated_task.error)
+            self.assertEqual(updated_task.error, "Task execution failed on the server")
             self.assertIsNotNone(updated_task.finished_at)
 
         # Deve disparar e-mail de falha definitiva
