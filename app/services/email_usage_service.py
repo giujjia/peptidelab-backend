@@ -1,9 +1,9 @@
 import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Tuple, Dict, Any, Optional
+from typing import Tuple, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, delete, update, text
+from sqlalchemy import select, func, update, text
 
 from app.core.config import settings
 from app.models.email_log import EmailLog
@@ -50,7 +50,7 @@ async def verificar_cooldown_e_limite_diario(db: AsyncSession, email: str) -> Tu
             tempo_restante = int((exp_cd - agora).total_seconds())
             if tempo_restante < 1:
                 tempo_restante = 1
-            return False, f"Aguarde {tempo_restante} segundos antes de solicitar novamente."
+            return False, f"Please wait {tempo_restante} seconds before requesting again."
 
     # 2. Limite de 5 envios em 24h
     key_daily = f"email_daily:{email_hash}"
@@ -63,7 +63,7 @@ async def verificar_cooldown_e_limite_diario(db: AsyncSession, email: str) -> Tu
             exp_daily = exp_daily.replace(tzinfo=timezone.utc)
         if exp_daily > agora:
             if rec_daily.count >= settings.EMAIL_RESEND_MAX_PER_DAY:
-                return False, f"Limite diário de {settings.EMAIL_RESEND_MAX_PER_DAY} solicitações de reenvio para este e-mail atingido. Tente novamente em 24 horas."
+                return False, f"Daily limit of {settings.EMAIL_RESEND_MAX_PER_DAY} resend requests for this email reached. Please try again in 24 hours."
 
     return True, "OK"
 
@@ -106,9 +106,16 @@ async def registrar_envio_rate_limit(db: AsyncSession, email: str):
 
     await db.commit()
 
+async def travar_rate_limit_email(db: AsyncSession, email: str) -> None:
+    if db.bind.dialect.name == "postgresql":
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:chave))"),
+            {"chave": f"email_rl:{gerar_hash_email(email)}"},
+        )
+
+
 async def obter_uso_mensal_utc(db: AsyncSession) -> Tuple[int, datetime]:
-    agora = datetime.now(timezone.utc)
-    inicio_mes_utc = datetime(agora.year, agora.month, 1, 0, 0, 0, tzinfo=timezone.utc)
+    inicio_mes_utc = _inicio_mes_utc()
 
     stmt = select(func.count(EmailLog.id)).where(
         EmailLog.created_at >= inicio_mes_utc,
@@ -126,42 +133,18 @@ async def verificar_trava_cota(db: AsyncSession, tipo_envio: str = "register") -
     # 1. Trava 100% - Bloqueio Total
     if uso_atual >= limite:
         logger.error(f"CRITICAL: Cota mensal do Resend atingida ({uso_atual}/{limite} - 100%). Bloqueando envio para '{tipo_envio}'.")
-        return False, "Não foi possível enviar o e-mail no momento, tente novamente mais tarde."
+        return False, "Could not send the email right now. Please try again later."
 
     # 2. Trava 95% - Bloqueio de Reenvio (Apenas 1º cadastro permitido)
     if pct >= settings.RESEND_HARD_BLOCK_THRESHOLD_PERCENT and tipo_envio == "resend":
         logger.warning(f"HIGH: Cota mensal do Resend em {pct:.1f}% ({uso_atual}/{limite}). Reenvios bloqueados.")
-        return False, "Não foi possível processar o reenvio de e-mail no momento. Tente novamente mais tarde."
+        return False, "Could not process the email resend right now. Please try again later."
 
     # 3. Alerta 80%
     if pct >= settings.RESEND_ALERT_THRESHOLD_PERCENT:
         logger.critical(f"ALERT: Cota mensal do Resend em {pct:.1f}% ({uso_atual}/{limite} e-mails enviados no mês).")
 
     return True, "OK"
-
-async def registrar_log_envio(
-    db: AsyncSession,
-    email: str,
-    reason: str,
-    status: str,
-    provider: str = "resend"
-):
-    email_mascarado = mascarar_email(email)
-    email_hash = gerar_hash_email(email)
-
-    log_entry = EmailLog(
-        masked_email=email_mascarado,
-        recipient_hash=email_hash,
-        reason=reason,
-        status=status,
-        provider=provider
-    )
-    db.add(log_entry)
-    await db.commit()
-
-    uso_total, _ = await obter_uso_mensal_utc(db)
-    logger.info(f"[EMAIL AUDIT] Status={status} | Reason={reason} | To={email_mascarado} | Provider={provider} | UsoMensal={uso_total}/{settings.RESEND_MONTHLY_LIMIT}")
-
 
 def _inicio_mes_utc() -> datetime:
     agora = datetime.now(timezone.utc)

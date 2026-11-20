@@ -16,7 +16,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from app.main import app  # noqa: E402
 from app.core.config import settings  # noqa: E402
 from app.core.database import Base, get_db  # noqa: E402
-from app.core.rate_limiter import limites_memoria, lock_memoria  # noqa: E402
 from app.auth.security import create_access_token, get_password_hash  # noqa: E402
 from app.models.user import User  # noqa: E402
 from app.models.session import Session  # noqa: E402
@@ -39,8 +38,6 @@ class TestAuthSessions(unittest.IsolatedAsyncioTestCase):
                 yield s
 
         app.dependency_overrides[get_db] = override_get_db
-        with lock_memoria:
-            limites_memoria.clear()
         self.client = TestClient(app)
         self.orig_verif = settings.REQUIRE_EMAIL_VERIFICATION
 

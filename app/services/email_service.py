@@ -298,19 +298,6 @@ def _conteudo_falha(sheet_name: str, task_id, job_id, session_id):
     return assunto, html_content, text_content, idempotency_key
 
 
-async def enviar_email_conclusao_task(
-    db: AsyncSession,
-    destinatario: str,
-    sheet_name: str,
-    total_linhas: int,
-    task_id: Optional[str] = None,
-    job_id: Optional[str] = None,
-    session_id: Optional[str] = None
-) -> bool:
-    assunto, html, texto, chave = _conteudo_conclusao(sheet_name, total_linhas, task_id, job_id, session_id)
-    return await enviar_email(db, destinatario, assunto, html, texto, reason="task_completion", idempotency_key=chave)
-
-
 def enviar_email_conclusao_task_sync(
     destinatario: str,
     sheet_name: str,
@@ -322,18 +309,6 @@ def enviar_email_conclusao_task_sync(
     """Synchronous wrapper for safe invocation from worker thread with idempotency"""
     assunto, html, texto, chave = _conteudo_conclusao(sheet_name, total_linhas, task_id, job_id, session_id)
     return enviar_email_sync(destinatario, assunto, html, texto, reason="task_completion", idempotency_key=chave)
-
-
-async def enviar_email_falha_task(
-    db: AsyncSession,
-    destinatario: str,
-    sheet_name: str,
-    task_id: Optional[str] = None,
-    job_id: Optional[str] = None,
-    session_id: Optional[str] = None
-) -> bool:
-    assunto, html, texto, chave = _conteudo_falha(sheet_name, task_id, job_id, session_id)
-    return await enviar_email(db, destinatario, assunto, html, texto, reason="task_failure", idempotency_key=chave)
 
 
 def enviar_email_falha_task_sync(

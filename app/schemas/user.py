@@ -1,7 +1,5 @@
 import re
-from pydantic import BaseModel, ConfigDict, field_validator
-from uuid import UUID
-from datetime import datetime
+from pydantic import BaseModel, field_validator
 from typing import Optional
 
 # Mesma regra do frontend (src/services/accountRules.ts): espacos nas pontas sao removidos,
@@ -9,6 +7,7 @@ from typing import Optional
 RE_EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 EMAIL_MAX_LENGTH = 254
 PASSWORD_MIN_LENGTH = 6
+PASSWORD_MAX_LENGTH = 128
 
 
 def normalizar_email(v) -> Optional[str]:
@@ -24,13 +23,15 @@ def normalizar_email(v) -> Optional[str]:
 def validar_email_format(v: str) -> str:
     email = normalizar_email(v)
     if email is None:
-        raise ValueError("Formato de e-mail inválido")
+        raise ValueError("Invalid email address")
     return email
 
 def validar_senha_forte(v: str) -> str:
     # len conta pontos de codigo Unicode, como [...senha].length no frontend
     if len(v) < PASSWORD_MIN_LENGTH:
-        raise ValueError("A senha deve ter pelo menos 6 caracteres")
+        raise ValueError("Password must be at least 6 characters")
+    if len(v) > PASSWORD_MAX_LENGTH:
+        raise ValueError(f"Password must be at most {PASSWORD_MAX_LENGTH} characters")
     return v
 
 class UserRegister(BaseModel):
@@ -56,20 +57,16 @@ class UserLogin(BaseModel):
     def validar_email(cls, v: str) -> str:
         return validar_email_format(v)
 
+    @field_validator("password")
+    @classmethod
+    def validar_senha_tamanho(cls, v: str) -> str:
+        if len(v) > PASSWORD_MAX_LENGTH:
+            raise ValueError(f"Password must be at most {PASSWORD_MAX_LENGTH} characters")
+        return v
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str
-
-class UserResponse(BaseModel):
-    id: UUID
-    email: str
-    role: str
-    active_status: bool
-    is_verified: bool = False
-    created_at: datetime
-    deleted_at: Optional[datetime] = None
-
-    model_config = ConfigDict(from_attributes=True)
 
 class ForgotPasswordRequest(BaseModel):
     email: str
@@ -98,8 +95,4 @@ class ResendVerificationRequest(BaseModel):
 
 class VerifyEmailRequest(BaseModel):
     token: str
-
-class UserRegisterResponse(UserResponse):
-    access_token: str
-    token_type: str = "bearer"
 

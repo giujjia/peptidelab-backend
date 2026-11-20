@@ -105,10 +105,8 @@ class TestEnvioAuditadoAsync(unittest.IsolatedAsyncioTestCase):
         provedor = mock.AsyncMock(return_value=True)
         with mock.patch.object(settings, "RESEND_API_KEY", "k"), \
                 mock.patch.object(email_service, "enviar_email_resend_api", provedor), \
-                mock.patch.object(email_service, "finalizar_envio", side_effect=RuntimeError("commit falhou")), \
-                mock.patch.object(email_service, "registrar_log_envio", side_effect=RuntimeError("commit falhou"),
-                                  create=True):
-            # Auditoria quebra depois do aceite do provedor, no caminho novo e no legado
+                mock.patch.object(email_service, "finalizar_envio", side_effect=RuntimeError("commit falhou")):
+            # Auditoria quebra depois do aceite do provedor
             async with AsyncSessionLocal() as db:
                 ok = await email_service.enviar_email(db, "a@example.com", "x", "<p>x</p>", reason="register")
         self.assertTrue(ok)

@@ -53,7 +53,7 @@ def _consultar_dns(dominio: str) -> None:
         dns.resolver.resolve(dominio, "MX", lifetime=3.0)
         return
     except dns.resolver.NXDOMAIN:
-        raise _DominioInexistente(f"O domínio '{dominio}' não existe.")
+        raise _DominioInexistente(f"The domain '{dominio}' does not exist.")
     except dns.resolver.NoAnswer:
         pass
     except (dns.exception.Timeout, dns.resolver.NoNameservers, OSError) as e:
@@ -64,7 +64,7 @@ def _consultar_dns(dominio: str) -> None:
     try:
         dns.resolver.resolve(dominio, "A", lifetime=3.0)
     except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
-        raise _DominioInexistente(f"O domínio '{dominio}' não possui registros MX ou A válidos.")
+        raise _DominioInexistente(f"The domain '{dominio}' has no valid MX or A records.")
     except (dns.exception.Timeout, dns.resolver.NoNameservers, OSError) as e:
         logger.warning(f"DNS A instavel para '{dominio}' ({e}). Fail-open.")
 
@@ -78,7 +78,7 @@ def _consultar_socket(dominio: str) -> None:
         socket.getaddrinfo(dominio, None)
     except socket.gaierror as e:
         if e.errno in _SOCKET_INEXISTENTE:
-            raise _DominioInexistente(f"O domínio '{dominio}' não existe.")
+            raise _DominioInexistente(f"The domain '{dominio}' does not exist.")
         logger.warning(f"Socket lookup instavel para '{dominio}' ({e}). Fail-open.")
     except OSError as e:
         logger.warning(f"Socket lookup instavel para '{dominio}' ({e}). Fail-open.")
@@ -91,10 +91,10 @@ def verificar_registro_mx_fail_open(email: str) -> Tuple[bool, str]:
     timeout ou erro de rede liberam, igualmente em MX, A e socket
     """
     if not validar_formato_email(email):
-        return False, "Formato de e-mail inválido."
+        return False, "Invalid email format."
 
     if e_dominio_descartavel(email):
-        return False, "Domínios de e-mail temporários/descartáveis não são permitidos."
+        return False, "Temporary or disposable email domains are not allowed."
 
     dominio = normalizar_email(email).split("@")[1]
     try:

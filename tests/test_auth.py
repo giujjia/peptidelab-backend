@@ -14,7 +14,6 @@ from auth_helpers import token_com_sessao  # noqa: E402
 from app.main import app
 from app.core.database import Base, get_db
 from app.core.config import settings
-from app.core.rate_limiter import limites_memoria, lock_memoria
 from app.models.user import User
 from app.models.session import Session
 from app.models.password_reset import PasswordReset
@@ -33,8 +32,6 @@ class TestAuthAndEmailVerificationFull(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self._orig_req_email = settings.REQUIRE_EMAIL_VERIFICATION
         settings.REQUIRE_EMAIL_VERIFICATION = True
-        with lock_memoria:
-            limites_memoria.clear()
 
         async with test_engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
@@ -77,7 +74,7 @@ class TestAuthAndEmailVerificationFull(unittest.IsolatedAsyncioTestCase):
             json={"email": "cad2@peptidelab.com", "password": "senha_segura_123"}
         )
         self.assertEqual(login_resp.status_code, 403)
-        self.assertIn("Conta não verificada", login_resp.json()["detail"])
+        self.assertIn("Account not verified", login_resp.json()["detail"])
 
     # 3. Token válido verifica usuário e login funciona
     @patch("app.api.routes.auth.enviar_email_verificacao")
@@ -221,7 +218,7 @@ class TestAuthAndEmailVerificationFull(unittest.IsolatedAsyncioTestCase):
     async def test_resend_anti_enumeracao(self, mock_email):
         resp = self.client.post("/api/v1/auth/resend-verification", json={"email": "fake_user@peptidelab.com"})
         self.assertEqual(resp.status_code, 200)
-        self.assertIn("Se houver uma conta pendente", resp.json()["message"])
+        self.assertIn("If an unverified account exists", resp.json()["message"])
         mock_email.assert_not_called()
 
     # 10. Resend possui rate limiting (1 a cada 2 min)
@@ -245,7 +242,7 @@ class TestAuthAndEmailVerificationFull(unittest.IsolatedAsyncioTestCase):
     async def test_forgot_password_anti_enumeracao(self, mock_email):
         resp = self.client.post("/api/v1/auth/forgot-password", json={"email": "nonexistent_forgot@peptidelab.com"})
         self.assertEqual(resp.status_code, 200)
-        self.assertIn("instruções de redefinição", resp.json()["message"])
+        self.assertIn("reset instructions", resp.json()["message"])
 
     # 12. Novo reset invalida token de reset anterior
     @patch("app.api.routes.auth.enviar_email_recuperacao")
@@ -332,7 +329,7 @@ class TestAuthAndEmailVerificationFull(unittest.IsolatedAsyncioTestCase):
             headers={"Authorization": f"Bearer {token_common}"}
         )
         self.assertEqual(resp_common.status_code, 403)
-        self.assertIn("Acesso restrito a administradores", resp_common.json().get("detail", ""))
+        self.assertIn("Access restricted to administrators", resp_common.json().get("detail", ""))
 
         # 15c. Usuário admin (role='admin') recebe 200
         resp_admin = self.client.get(

@@ -49,6 +49,14 @@ def pytest_make_collect_report(collector):
 
 
 @pytest.fixture(autouse=True)
+def _no_dns_in_routes():
+    # Cadastro e reenvio nao consultam DNS real; a politica de DNS tem testes proprios no servico
+    from unittest import mock
+    with mock.patch("app.api.routes.auth.verificar_email_dominio", mock.AsyncMock(return_value=(True, "OK"))):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _isolated_environment(request):
     # Cada teste roda com o ambiente do proprio arquivo e devolve o estado anterior ao fim
     saved_env = dict(os.environ)

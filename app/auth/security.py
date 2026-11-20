@@ -22,6 +22,8 @@ def get_password_hash(password: str) -> str:
     db_hash = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 100000)
     return f"{salt.hex()}${db_hash.hex()}"
 
+DUMMY_PASSWORD_HASH = get_password_hash("peptidelab-dummy-password-timing-pad")
+
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     try:
         parts = hashed_password.split("$")
@@ -68,36 +70,36 @@ async def _usuario_do_token(token: str, db: AsyncSession) -> User:
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
     except jwt.ExpiredSignatureError:
-        raise _nao_autorizado("Token expirado")
+        raise _nao_autorizado("Token expired")
     except jwt.InvalidTokenError:
-        raise _nao_autorizado("Token invalido")
+        raise _nao_autorizado("Invalid token")
 
     try:
         user_uuid = uuid.UUID(str(payload.get("sub")))
         sid_uuid = uuid.UUID(str(payload.get("sid")))
     except ValueError:
-        raise _nao_autorizado("Token invalido: sub ou sid ausente")
+        raise _nao_autorizado("Invalid token: missing sub or sid")
 
     res_session = await db.execute(select(Session).where(Session.id == sid_uuid))
     sessao_rec = res_session.scalars().first()
     if (
         sessao_rec is None
         or sessao_rec.user_id != user_uuid
-        or sessao_rec.token_hash != hash_token(token)
+        or not secrets.compare_digest(sessao_rec.token_hash, hash_token(token))
     ):
-        raise _nao_autorizado("Sessao invalida")
+        raise _nao_autorizado("Invalid session")
     if sessao_rec.revoked_at is not None:
-        raise _nao_autorizado("Sessao revogada")
+        raise _nao_autorizado("Session revoked")
     expira = sessao_rec.expires_at
     if expira.tzinfo is None:
         expira = expira.replace(tzinfo=timezone.utc)
     if expira <= datetime.now(timezone.utc):
-        raise _nao_autorizado("Sessao expirada")
+        raise _nao_autorizado("Session expired")
 
     result = await db.execute(select(User).where(User.id == user_uuid))
     user = result.scalars().first()
     if not user or not user.active_status or user.deleted_at is not None:
-        raise _nao_autorizado("Usuario inativo ou removido")
+        raise _nao_autorizado("User is inactive or removed")
     return user
 
 
@@ -110,7 +112,7 @@ async def get_current_user_id(
     if not user.is_verified:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Conta não verificada. Por favor, confirme seu e-mail.",
+            detail="Account not verified. Please confirm your email.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 

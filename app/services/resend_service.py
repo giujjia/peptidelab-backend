@@ -29,7 +29,7 @@ async def enviar_email_resend_api(
             logger.error(f"Falha de Infraestrutura: RESEND_API_KEY ausente em ambiente de produção (ENVIRONMENT={settings.ENVIRONMENT}).")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Erro de configuração no servidor de e-mail em produção."
+                detail="Email server configuration error in production."
             )
         logger.info(f"[RESEND MOCK] Servidor sem API Key (ENV={settings.ENVIRONMENT}). E-mail para '{mascarar_email(destinatario)}' simulado com sucesso.")
         return True

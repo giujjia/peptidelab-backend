@@ -2,15 +2,10 @@ import ipaddress
 import logging
 import random
 import time
-from threading import Lock
 from fastapi import Request, HTTPException, status
 from sqlalchemy import text
 
 logger = logging.getLogger(__name__)
-
-# Mantidos apenas para compatibilidade de imports antigos; o contador real fica no banco
-limites_memoria = {}
-lock_memoria = Lock()
 
 _UPSERT = text(
     "INSERT INTO rate_limit_counters (key, count, reset_at) VALUES (:chave, 1, :reset) "
@@ -74,7 +69,10 @@ async def verificar_limite(chave: str, limite: int, janela: int) -> bool:
 def rate_limiter(limite: int = 10, janela: int = 60):
     async def dependency(request: Request):
         ip = get_client_ip(request)
-        chave = f"rate_limit:{request.url.path}:{ip}"
+        scope = getattr(request, "scope", None)
+        route = scope.get("route") if isinstance(scope, dict) else None
+        path_key = getattr(route, "path", request.url.path)
+        chave = f"rate_limit:{path_key}:{ip}"
 
         if not await verificar_limite(chave, limite, janela):
             raise HTTPException(

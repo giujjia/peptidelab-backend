@@ -1,13 +1,11 @@
 from datetime import datetime, timedelta, timezone
-import os
 import uuid
-import hashlib
 import secrets
 import jwt
 import logging
-from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
+from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.security import HTTPAuthorizationCredentials
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
 from app.core.database import get_db
@@ -19,29 +17,75 @@ from app.schemas.user import (
     UserRegister,
     UserLogin,
     TokenResponse,
-    UserResponse,
     ForgotPasswordRequest,
     ResetPasswordRequest,
     ResendVerificationRequest,
     VerifyEmailRequest,
 )
 from app.core.config import settings
-from app.auth.security import get_password_hash, verify_password, create_access_token, get_current_user_id, JWT_SECRET, JWT_ALGORITHM, security
+from app.auth.security import (
+    DUMMY_PASSWORD_HASH,
+    get_password_hash,
+    verify_password,
+    create_access_token,
+    get_current_user_id,
+    hash_token,
+    JWT_SECRET,
+    JWT_ALGORITHM,
+    security,
+)
 from app.core.rate_limiter import rate_limiter, get_client_ip
 from app.core.login_lockout import esta_bloqueado, registrar_falha, limpar_falhas
 from app.services.email_validator_service import verificar_email_dominio
 from app.services.email_usage_service import (
     verificar_cooldown_e_limite_diario,
     registrar_envio_rate_limit,
+    travar_rate_limit_email,
     verificar_trava_cota,
     obter_uso_mensal_utc,
-    mascarar_email,
 )
 from app.services.email_service import enviar_email_verificacao, enviar_email_recuperacao
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["Auth"])
+
+
+async def _issue_email_verification(db: AsyncSession, user_id: uuid.UUID) -> str:
+    agora_utc = datetime.now(timezone.utc)
+    res = await db.execute(
+        select(EmailVerification).where(
+            EmailVerification.user_id == user_id,
+            EmailVerification.used_at == None,
+            EmailVerification.expires_at > agora_utc,
+        )
+    )
+    verif = res.scalars().first()
+    token_raw = secrets.token_urlsafe(32)
+    expires_at = agora_utc + timedelta(hours=settings.EMAIL_VERIFICATION_TOKEN_EXPIRY_HOURS)
+    if verif:
+        verif.token_hash = hash_token(token_raw)
+        verif.expires_at = expires_at
+        db.add(verif)
+    else:
+        db.add(EmailVerification(token_hash=hash_token(token_raw), user_id=user_id, expires_at=expires_at))
+    await db.commit()
+    return token_raw
+
+
+async def _create_user_session(db: AsyncSession, user_id: uuid.UUID, request: Request, ip_address: str) -> str:
+    session_id = uuid.uuid4()
+    token = create_access_token(data={"sub": str(user_id), "sid": str(session_id)})
+    db.add(Session(
+        id=session_id,
+        token_hash=hash_token(token),
+        user_id=user_id,
+        expires_at=datetime.now(timezone.utc) + timedelta(days=1),
+        user_agent=request.headers.get("user-agent"),
+        ip_address=ip_address,
+    ))
+    await db.commit()
+    return token
 
 @router.post("/register", status_code=status.HTTP_201_CREATED, dependencies=[Depends(rate_limiter(limite=5, janela=3600))])
 async def registrar_usuario(
@@ -72,10 +116,10 @@ async def registrar_usuario(
         if user_existente:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Email ja cadastrado"
+                detail="Email already registered"
             )
 
-        hash_senha = get_password_hash(req.password)
+        hash_senha = await run_in_threadpool(get_password_hash, req.password)
         is_verified_default = not settings.REQUIRE_EMAIL_VERIFICATION
         novo_user = User(
             email=req.email,
@@ -87,32 +131,7 @@ async def registrar_usuario(
         await db.refresh(novo_user)
 
         if settings.REQUIRE_EMAIL_VERIFICATION:
-            # Idempotência: Verifica se já existe um token válido e não expirado
-            agora_utc = datetime.now(timezone.utc)
-            stmt_verif = select(EmailVerification).where(
-                EmailVerification.user_id == novo_user.id,
-                EmailVerification.used_at == None,
-                EmailVerification.expires_at > agora_utc
-            )
-            res_v = await db.execute(stmt_verif)
-            verif_existente = res_v.scalars().first()
-
-            if verif_existente:
-                token_raw = secrets.token_urlsafe(32)
-                verif_existente.token_hash = hashlib.sha256(token_raw.encode()).hexdigest()
-                verif_existente.expires_at = agora_utc + timedelta(hours=settings.EMAIL_VERIFICATION_TOKEN_EXPIRY_HOURS)
-                db.add(verif_existente)
-                await db.commit()
-            else:
-                token_raw = secrets.token_urlsafe(32)
-                token_hash = hashlib.sha256(token_raw.encode()).hexdigest()
-                reg_verificacao = EmailVerification(
-                    token_hash=token_hash,
-                    user_id=novo_user.id,
-                    expires_at=agora_utc + timedelta(hours=settings.EMAIL_VERIFICATION_TOKEN_EXPIRY_HOURS)
-                )
-                db.add(reg_verificacao)
-                await db.commit()
+            token_raw = await _issue_email_verification(db, novo_user.id)
 
             # Conta existe mesmo sem entrega; o reenvio continua disponivel e o cooldown nao e consumido
             email_enviado = await enviar_email_verificacao(db, novo_user.email, token_raw, reason="register")
@@ -132,17 +151,7 @@ async def registrar_usuario(
 
         # Auto-login apenas para conta ja verificada, com sessao persistida e revogavel
         if novo_user.is_verified:
-            session_id = uuid.uuid4()
-            token = create_access_token(data={"sub": str(novo_user.id), "sid": str(session_id)})
-            db.add(Session(
-                id=session_id,
-                token_hash=hashlib.sha256(token.encode()).hexdigest(),
-                user_id=novo_user.id,
-                expires_at=datetime.now(timezone.utc) + timedelta(days=1),
-                user_agent=request.headers.get("user-agent"),
-                ip_address=request.client.host if request.client else None
-            ))
-            await db.commit()
+            token = await _create_user_session(db, novo_user.id, request, get_client_ip(request))
             resposta["access_token"] = token
             resposta["token_type"] = "bearer"
 
@@ -154,7 +163,7 @@ async def registrar_usuario(
         logger.error(f"Erro no banco ao registrar usuario: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Falha ao registrar usuário. Tente novamente."
+            detail="Failed to register user. Please try again."
         )
 
 @router.post("/login", response_model=TokenResponse, dependencies=[Depends(rate_limiter(limite=5, janela=60))])
@@ -168,7 +177,7 @@ async def login_usuario(
     if await esta_bloqueado(req.email, ip):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Conta temporariamente bloqueada por excesso de tentativas de login. Tente novamente em 15 minutos."
+            detail="Account temporarily locked due to too many login attempts. Please try again in 15 minutes."
         )
 
     try:
@@ -178,25 +187,28 @@ async def login_usuario(
         logger.error(f"Erro ao consultar usuario no banco: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Erro no servidor durante o login. Tente novamente."
+            detail="Server error during login. Please try again."
         )
 
-    if not user or not verify_password(req.password, user.hashed_password):
+    password_ok = await run_in_threadpool(
+        verify_password, req.password, user.hashed_password if user else DUMMY_PASSWORD_HASH
+    )
+    if not user or not password_ok:
         bloqueado = await registrar_falha(req.email, ip)
         if bloqueado:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Conta temporariamente bloqueada por excesso de tentativas de login. Tente novamente em 15 minutos."
+                detail="Account temporarily locked due to too many login attempts. Please try again in 15 minutes."
             )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Email ou senha incorretos"
+            detail="Incorrect email or password"
         )
 
     if settings.REQUIRE_EMAIL_VERIFICATION and not user.is_verified:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Conta não verificada. Por favor, confirme seu e-mail."
+            detail="Account not verified. Please confirm your email."
         )
 
     await limpar_falhas(req.email, ip)
@@ -210,30 +222,14 @@ async def login_usuario(
             await db.commit()
             await db.refresh(user)
 
-        session_id = uuid.uuid4()
-        token = create_access_token(data={"sub": str(user.id), "sid": str(session_id)})
-        token_hash = hashlib.sha256(token.encode()).hexdigest()
-        user_agent = request.headers.get("user-agent")
-        ip_address = request.client.host if request.client else None
-
-        nova_sessao = Session(
-            id=session_id,
-            token_hash=token_hash,
-            user_id=user.id,
-            expires_at=datetime.now(timezone.utc) + timedelta(days=1),
-            user_agent=user_agent,
-            ip_address=ip_address
-        )
-        db.add(nova_sessao)
-        await db.commit()
-
+        token = await _create_user_session(db, user.id, request, ip)
         return {"access_token": token, "token_type": "bearer"}
     except Exception as e:
         await db.rollback()
         logger.error(f"Erro no banco ao registrar sessao de login: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Falha na criação da sessão de login. Tente novamente."
+            detail="Failed to create login session. Please try again."
         )
 
 @router.delete("/account", status_code=200)
@@ -246,14 +242,24 @@ async def deletar_conta(
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Usuario nao encontrado"
+            detail="User not found"
         )
 
-    user.deleted_at = datetime.now(timezone.utc)
+    agora = datetime.now(timezone.utc)
+    user.deleted_at = agora
     user.active_status = False
     db.add(user)
+    await db.execute(
+        update(Session).where(Session.user_id == user.id, Session.revoked_at.is_(None)).values(revoked_at=agora)
+    )
+    await db.execute(
+        update(PasswordReset).where(PasswordReset.user_id == user.id, PasswordReset.used_at.is_(None)).values(used_at=agora)
+    )
+    await db.execute(
+        update(EmailVerification).where(EmailVerification.user_id == user.id, EmailVerification.used_at.is_(None)).values(used_at=agora)
+    )
     await db.commit()
-    return {"message": "Conta desativada com sucesso"}
+    return {"message": "Account deactivated successfully"}
 
 @router.post("/logout", status_code=200)
 async def logout_usuario(
@@ -266,7 +272,7 @@ async def logout_usuario(
         sid_uuid = uuid.UUID(str(payload.get("sid")))
     except (jwt.InvalidTokenError, ValueError):
         # Token sem sessao valida nao tem o que revogar
-        return {"message": "Sessao encerrada com sucesso"}
+        return {"message": "Session ended successfully"}
 
     try:
         result = await db.execute(select(Session).where(Session.id == sid_uuid))
@@ -279,25 +285,11 @@ async def logout_usuario(
         logger.error(f"Falha ao revogar sessao no logout: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Nao foi possivel encerrar a sessao no servidor. Tente novamente."
+            detail="Could not end session on the server. Please try again."
         )
-    return {"message": "Sessao encerrada com sucesso"}
+    return {"message": "Session ended successfully"}
 
-@router.post("/logout/all", status_code=200)
-async def logout_todas_sessoes(
-    user_id: uuid.UUID = Depends(get_current_user_id),
-    db: AsyncSession = Depends(get_db)
-):
-    stmt = (
-        update(Session)
-        .where(Session.user_id == user_id, Session.revoked_at == None)
-        .values(revoked_at=datetime.now(timezone.utc))
-    )
-    await db.execute(stmt)
-    await db.commit()
-    return {"message": "Todas as sessoes revogadas com sucesso"}
-
-@router.post("/verify-email", status_code=200)
+@router.post("/verify-email", status_code=200, dependencies=[Depends(rate_limiter(limite=10, janela=300))])
 async def verificar_email(
     req: VerifyEmailRequest,
     db: AsyncSession = Depends(get_db)
@@ -305,10 +297,10 @@ async def verificar_email(
     if not req.token:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Token de verificação não informado"
+            detail="Verification token not provided"
         )
 
-    token_hash = hashlib.sha256(req.token.encode()).hexdigest()
+    token_hash = hash_token(req.token)
     result = await db.execute(
         select(EmailVerification).where(EmailVerification.token_hash == token_hash).with_for_update()
     )
@@ -316,7 +308,7 @@ async def verificar_email(
     if not verificacao:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Token de verificação inválido ou expirado"
+            detail="Invalid or expired verification token"
         )
 
     expires_at_utc = verificacao.expires_at
@@ -326,7 +318,7 @@ async def verificar_email(
     if verificacao.used_at is not None or expires_at_utc < datetime.now(timezone.utc):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Token de verificação inválido ou expirado"
+            detail="Invalid or expired verification token"
         )
 
     res_user = await db.execute(select(User).where(User.id == verificacao.user_id))
@@ -334,7 +326,7 @@ async def verificar_email(
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Usuário associado não encontrado"
+            detail="Associated user not found"
         )
 
     verificacao.used_at = datetime.now(timezone.utc)
@@ -343,7 +335,7 @@ async def verificar_email(
     db.add(user)
     await db.commit()
 
-    return {"message": "E-mail verificado com sucesso!"}
+    return {"message": "Email verified successfully!"}
 
 @router.post("/resend-verification", status_code=200, dependencies=[Depends(rate_limiter(limite=10, janela=3600))])
 async def reenviar_verificacao(
@@ -361,6 +353,7 @@ async def reenviar_verificacao(
         )
 
     # 2. Cooldown de 60s e Limite Diário de 5 envios/24h por e-mail (Persistido no DB)
+    await travar_rate_limit_email(db, email_norm)
     ok_rate, msg_rate = await verificar_cooldown_e_limite_diario(db, email_norm)
     if not ok_rate:
         raise HTTPException(
@@ -376,7 +369,7 @@ async def reenviar_verificacao(
             detail=msg_cota
         )
 
-    resposta_generica = {"message": "Se houver uma conta pendente de verificação associada a este e-mail, enviaremos uma nova mensagem."}
+    resposta_generica = {"message": "If an unverified account exists for this email, a new verification message will be sent."}
 
     # Cooldown e limite diario contam todo pedido aceito, antes de saber se a conta existe,
     # para que inexistente, pendente e confirmada respondam igual nas mesmas sequencias
@@ -387,32 +380,7 @@ async def reenviar_verificacao(
     if not user or user.is_verified:
         return resposta_generica
 
-    # Idempotência: Se já houver token válido não expirado, reutilizar
-    agora_utc = datetime.now(timezone.utc)
-    stmt_token = select(EmailVerification).where(
-        EmailVerification.user_id == user.id,
-        EmailVerification.used_at == None,
-        EmailVerification.expires_at > agora_utc
-    )
-    res_token = await db.execute(stmt_token)
-    verif_existente = res_token.scalars().first()
-
-    if verif_existente:
-        token_raw = secrets.token_urlsafe(32)
-        verif_existente.token_hash = hashlib.sha256(token_raw.encode()).hexdigest()
-        verif_existente.expires_at = agora_utc + timedelta(hours=settings.EMAIL_VERIFICATION_TOKEN_EXPIRY_HOURS)
-        db.add(verif_existente)
-        await db.commit()
-    else:
-        token_raw = secrets.token_urlsafe(32)
-        token_hash = hashlib.sha256(token_raw.encode()).hexdigest()
-        reg_verificacao = EmailVerification(
-            token_hash=token_hash,
-            user_id=user.id,
-            expires_at=agora_utc + timedelta(hours=settings.EMAIL_VERIFICATION_TOKEN_EXPIRY_HOURS)
-        )
-        db.add(reg_verificacao)
-        await db.commit()
+    token_raw = await _issue_email_verification(db, user.id)
 
     # Resposta igual em qualquer caso para nao revelar a conta
     if not await enviar_email_verificacao(db, user.email, token_raw, reason="resend"):
@@ -432,7 +400,7 @@ async def solicitar_recuperacao(
             detail="Request limit exceeded. Please try again later."
         )
 
-    resposta_generica = {"message": "Se houver uma conta associada a este e-mail, enviaremos as instruções de redefinição."}
+    resposta_generica = {"message": "If an account exists for this email, reset instructions will be sent."}
 
     result = await db.execute(select(User).where(User.email == email_norm))
     user = result.scalars().first()
@@ -448,7 +416,7 @@ async def solicitar_recuperacao(
     await db.execute(stmt)
 
     token_raw = secrets.token_urlsafe(32)
-    token_hash = hashlib.sha256(token_raw.encode()).hexdigest()
+    token_hash = hash_token(token_raw)
 
     reset_rec = PasswordReset(
         token_hash=token_hash,
@@ -477,7 +445,7 @@ async def obter_uso_email_admin(
     if not user or user.role != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Acesso restrito a administradores"
+            detail="Access restricted to administrators"
         )
 
     uso_atual, inicio_mes = await obter_uso_mensal_utc(db)
@@ -496,12 +464,12 @@ async def obter_uso_email_admin(
         }
     }
 
-@router.post("/reset-password", status_code=200)
+@router.post("/reset-password", status_code=200, dependencies=[Depends(rate_limiter(limite=10, janela=300))])
 async def redefinir_senha(
     req: ResetPasswordRequest,
     db: AsyncSession = Depends(get_db)
 ):
-    token_hash = hashlib.sha256(req.token.encode()).hexdigest()
+    token_hash = hash_token(req.token)
     result = await db.execute(
         select(PasswordReset).where(PasswordReset.token_hash == token_hash).with_for_update()
     )
@@ -509,7 +477,7 @@ async def redefinir_senha(
     if not reset_rec:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Token invalido ou expirado"
+            detail="Invalid or expired token"
         )
 
     expires_at_utc = reset_rec.expires_at
@@ -518,7 +486,7 @@ async def redefinir_senha(
     if reset_rec.used_at is not None or expires_at_utc < datetime.now(timezone.utc):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Token invalido ou expirado"
+            detail="Invalid or expired token"
         )
 
     result_user = await db.execute(select(User).where(User.id == reset_rec.user_id))
@@ -526,12 +494,12 @@ async def redefinir_senha(
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Usuario nao encontrado"
+            detail="User not found"
         )
 
     agora = datetime.now(timezone.utc)
     reset_rec.used_at = agora
-    user.hashed_password = get_password_hash(req.new_password)
+    user.hashed_password = await run_in_threadpool(get_password_hash, req.new_password)
     db.add(reset_rec)
     db.add(user)
     # Nova senha encerra todas as sessoes e invalida outros links de recuperacao pendentes
@@ -543,4 +511,4 @@ async def redefinir_senha(
     )
     await db.commit()
 
-    return {"message": "Senha redefinida com sucesso"}
+    return {"message": "Password reset successfully"}
