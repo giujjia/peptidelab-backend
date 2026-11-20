@@ -22,7 +22,7 @@ from app.auth.security import get_current_user_id, get_optional_user_id
 from app.core.config import settings
 from app.core.database import get_db
 from app.services.analysis_session import (
-    criar_sessao, obter_sessao, remover_sessao, detectar_colunas, sessoes_com_tarefa_ativa
+    criar_sessao, obter_sessao, remover_sessao, sessoes_com_tarefa_ativa
 )
 from app.services.session_store import SheetVersionConflict
 from app.services.gene_lookup import lookup_gene_symbols_batch, GeneReferenceUnavailable
@@ -150,33 +150,6 @@ def _new_session(sheets: Dict[str, pd.DataFrame], uid_str: Optional[str]) -> dic
     return {
         "session_id": session.session_id,
         "sheets": {name: {"columns": df.columns.tolist(), "row_count": len(df)} for name, df in sheets.items()},
-        "suggested_mapping": detectar_colunas(sheets),
-    }
-
-
-class ColumnMappingRequest(BaseModel):
-    session_id: str
-    mapping: Dict[str, Dict[str, str]]
-
-@router.post("/confirm-mapping")
-def confirm_column_mapping(
-    req: ColumnMappingRequest,
-    user_id: Optional[uuid.UUID] = Depends(get_optional_user_id),
-):
-    """Confirma mapeamento de colunas e retorna dados da primeira sheet"""
-    uid_str = str(user_id) if user_id else None
-    session = obter_sessao(req.session_id, uid_str)
-    if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
-
-    session.column_mapping = req.mapping
-    first_sheet = list(session.sheets.keys())[0]
-    data = session.get_sheet_data(first_sheet)
-
-    return {
-        "success": True,
-        "active_sheet": first_sheet,
-        "data": data,
     }
 
 

@@ -3,11 +3,17 @@ import re
 import sys
 import gzip
 import logging
-import urllib.request
-import urllib.parse
 from collections import defaultdict
-from datetime import datetime
 from typing import List, Tuple
+
+from app.scripts.builders._refseq_ftp import (
+    BASE_URL,
+    NETWORK_TIMEOUT,
+    download_file_if_needed,
+    fetch_matching_files,
+    get_remote_last_modified,
+    setup_builder_logging,
+)
 
 try:
     from Bio import SeqIO  # type: ignore
@@ -18,10 +24,6 @@ except ImportError:
     )
     raise
 
-# Conexao parada nao trava o setup para sempre; o download continua enquanto chegam dados
-NETWORK_TIMEOUT = 120
-
-BASE_URL = "https://ftp.ncbi.nlm.nih.gov/refseq/H_sapiens/mRNA_Prot/"
 FILE_PATTERN = re.compile(r"human\.\d+\.rna\.gbff\.gz")
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(SCRIPT_DIR)))
@@ -32,79 +34,17 @@ RESULT_FILE = os.path.join(STORAGE_DIR, "data", "nm_cds_positions.tsv")
 NM_NP_FILE = os.path.join(STORAGE_DIR, "data", "nm.np.txt")
 LOG_FILE = os.path.join(STORAGE_DIR, "data", "cds_extraction.log")
 
+
 def setup_logging() -> None:
-    os.makedirs(os.path.join(STORAGE_DIR, "data"), exist_ok=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(message)s",
-        handlers=[
-            logging.FileHandler(LOG_FILE, mode="w", encoding="utf-8"),
-            logging.StreamHandler(sys.stdout),
-        ],
-    )
+    setup_builder_logging(LOG_FILE)
+
 
 def fetch_directory_listing() -> List[str]:
-    logging.info("Consultando indice FTP em %s", BASE_URL)
-    response = urllib.request.urlopen(BASE_URL, timeout=NETWORK_TIMEOUT)
-    html = response.read().decode("utf-8", errors="replace")
-    files = FILE_PATTERN.findall(html)
+    return fetch_matching_files(FILE_PATTERN, BASE_URL)
 
-    seen = set()
-    unique_files = []
-
-    for fname in files:
-        if fname not in seen:
-            seen.add(fname)
-            unique_files.append(fname)
-
-    logging.info("%d arquivo(s) .gbff.gz encontrado(s) no indice", len(unique_files))
-    return unique_files
-
-def get_remote_last_modified(url: str) -> datetime:
-    req = urllib.request.Request(url, method="HEAD")
-    with urllib.request.urlopen(req, timeout=NETWORK_TIMEOUT) as response:
-        last_mod = response.headers.get("Last-Modified")
-        if not last_mod:
-            return datetime.fromtimestamp(0)
-        return datetime.strptime(last_mod, "%a, %d %b %Y %H:%M:%S %Z")
 
 def download_file(filename: str) -> None:
-    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-    local_path = os.path.join(DOWNLOAD_DIR, filename)
-    remote_url = urllib.parse.urljoin(BASE_URL, filename)
-
-    try:
-        remote_date = get_remote_last_modified(remote_url)
-    except Exception as exc:
-        logging.warning("Nao foi possivel obter Last-Modified de %s: %s", remote_url, exc)
-        remote_date = datetime.max
-
-    if os.path.exists(local_path):
-        local_mtime = datetime.fromtimestamp(os.path.getmtime(local_path))
-        if local_mtime >= remote_date:
-            logging.info("Arquivo %s ja esta atualizado ignorando download", filename)
-            return
-
-    logging.info("Baixando %s", filename)
-
-    try:
-        with urllib.request.urlopen(remote_url, timeout=NETWORK_TIMEOUT) as response, open(local_path, "wb") as out_f:
-            while True:
-                chunk = response.read(1024 * 1024)
-                if not chunk:
-                    break
-                out_f.write(chunk)
-
-        mtime = remote_date.timestamp() if remote_date != datetime.max else None
-        if mtime:
-            os.utime(local_path, (mtime, mtime))
-
-        logging.info("Download de %s concluido", filename)
-    except Exception as exc:
-        logging.error("Falha ao baixar %s: %s", filename, exc)
-        if os.path.exists(local_path):
-            os.remove(local_path)
-        raise RuntimeError(f"Download falhou: {filename}") from exc
+    download_file_if_needed(filename, DOWNLOAD_DIR, BASE_URL, last_modified_fn=get_remote_last_modified)
 
 def parse_gbff(file_path: str) -> List[Tuple[str, str, int, int, str]]:
     results: List[Tuple[str, str, int, int, str]] = []

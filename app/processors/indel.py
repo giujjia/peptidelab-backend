@@ -111,6 +111,43 @@ def _sitio_triptico(peptideo: str) -> str:
             resultado += pep
     return resultado
 
+def _reference_peptide(sequence: str, pos1: int) -> str:
+    marked = list(sequence)
+    marked[pos1 - 1] = marked[pos1 - 1].lower()
+    marked_seq = "".join(marked)
+    pepref = ""
+    for ref_match in re.finditer(r"([^RK]+[RK]?)", marked_seq):
+        ref_pep = ref_match.group(1)
+        if re.search(r"[a-z]", ref_pep):
+            pepref = ref_pep
+    return pepref
+
+
+def _emit_mutated_peptides(aminoacidos: str, np: str, snp_id: str, mutacao: str, ref_pep_fn, dbsaida, dbrelacao):
+    generated = 0
+    concat = ""
+    for match in re.finditer(r"([^RK]+[RK]?)", aminoacidos):
+        pep = match.group(1)
+        if not re.search(r"[a-z]", pep):
+            continue
+        pepref = ref_pep_fn(pep)
+        if "z" in pep:
+            pep = _stop_codon(pep)
+            if not pep:
+                continue
+        if re.search(r"[rk]", pep):
+            pep = _sitio_triptico(pep)
+        if pep and 7 <= len(pep) <= 35:
+            write_fasta(dbsaida, np, pep)
+            generated += 1
+            for p_match in re.finditer(r"([^RK]+[RK]?)", pep, re.IGNORECASE):
+                p = p_match.group(1)
+                pep_pos = aminoacidos.find(p, match.start())
+                write_relation_row(dbrelacao, np, snp_id, mutacao, pep_pos + 1, p, pepref)
+            concat += pep
+    return generated, concat
+
+
 def process_indel(
     input_file: str,
     ref_fasta: str,
@@ -207,87 +244,35 @@ def process_indel(
             # Caso 2: delecao e insercao
             elif var == "del" and alt == "ins":
                 referencia = aminoacidos
-                seq1 = aminoacidos[:pos1 - 1]
-                seq2 = aminoacidos[pos1:]
-                seq1 += "".join(extra_aas)
-                aminoacidos = seq1 + seq2
-                for match in re.finditer(r"([^RK]+[RK]?)", aminoacidos):
-                    pep = match.group(1)
-                    if not re.search(r"[a-z]+", pep):
-                        continue
-                    if "z" in pep:
-                        pep = _stop_codon(pep)
-                        if not pep:
-                            continue
-                    if re.search(r"[rk]", pep):
-                        pep = _sitio_triptico(pep)
-                    peptideos = list(referencia)
-                    peptideos[pos1 - 1] = peptideos[pos1 - 1].lower()
-                    referencia_marcada = "".join(peptideos)
-                    pepref = ""
-                    for ref_match in re.finditer(r"([^RK]+[RK]?)", referencia_marcada):
-                        ref_pep = ref_match.group(1)
-                        if re.search(r"[a-z]", ref_pep):
-                            pepref = ref_pep
-                    if pep and 7 <= len(pep) <= 35:
-                        write_fasta(DBSAIDA, np, pep)
-                        generated += 1
-                        for p_match in re.finditer(r"([^RK]+[RK]?)", pep, re.IGNORECASE):
-                            p = p_match.group(1)
-                            # Busca a partir do trecho alterado: sequencia repetida antes na proteina nao conta
-                            pep_pos = aminoacidos.find(p, match.start())
-                            write_relation_row(DBRELACAO, np, snp_id, mutacao, pep_pos + 1, p, pepref)
-                        concat_peptideo += pep
+                aminoacidos = aminoacidos[:pos1 - 1] + "".join(extra_aas) + aminoacidos[pos1:]
+                count, piece = _emit_mutated_peptides(
+                    aminoacidos, np, snp_id, mutacao, lambda _: _reference_peptide(referencia, pos1), DBSAIDA, DBRELACAO
+                )
+                generated += count
+                concat_peptideo += piece
 
             # Caso 3: apenas insercao
             elif indel == "ins":
                 pos2 = var
-                seq1 = aminoacidos[:pos1]
-                seq2 = aminoacidos[pos2 - 1:]
-                seq1 += "".join(extra_aas)
-                aminoacidos = seq1 + seq2
-                for match in re.finditer(r"([^RK]+[RK]?)", aminoacidos):
-                    pep = match.group(1)
-                    if not re.search(r"[a-z]", pep):
-                        continue
-                    pepref = re.sub(r"[a-z]+", "", pep)
-                    if "z" in pep:
-                        pep = _stop_codon(pep)
-                        if not pep:
-                            continue
-                    if re.search(r"[rk]", pep):
-                        pep = _sitio_triptico(pep)
-                    if pep and 7 <= len(pep) <= 35:
-                        write_fasta(DBSAIDA, np, pep)
-                        generated += 1
-                        for p_match in re.finditer(r"([^RK]+[RK]?)", pep, re.IGNORECASE):
-                            p = p_match.group(1)
-                            # Busca a partir do trecho alterado: sequencia repetida antes na proteina nao conta
-                            pep_pos = aminoacidos.find(p, match.start())
-                            write_relation_row(DBRELACAO, np, snp_id, mutacao, pep_pos + 1, p, pepref)
-                        concat_peptideo += pep
+                aminoacidos = aminoacidos[:pos1] + "".join(extra_aas) + aminoacidos[pos2 - 1:]
+                count, piece = _emit_mutated_peptides(
+                    aminoacidos, np, snp_id, mutacao, lambda p: re.sub(r"[a-z]+", "", p), DBSAIDA, DBRELACAO
+                )
+                generated += count
+                concat_peptideo += piece
 
             # Caso 4: delecao de intervalo
             elif indel == "del" and tipo is None and isinstance(var, int):
                 pos2 = var
                 referencia = aminoacidos
-                seq1 = aminoacidos[:pos1 - 1] + "x"
-                seq2 = aminoacidos[pos2:]
-                aminoacidos = seq1 + seq2
+                aminoacidos = aminoacidos[:pos1 - 1] + "x" + aminoacidos[pos2:]
                 for match in re.finditer(r"([^RK]+[RK]?)", aminoacidos):
                     pep = match.group(1)
                     if not re.search(r"[a-z]+", pep):
                         continue
                     pep_pos = aminoacidos.index(pep)
                     pep = pep.replace("x", "")
-                    peptideos = list(referencia)
-                    peptideos[pos1 - 1] = peptideos[pos1 - 1].lower()
-                    referencia_marcada = "".join(peptideos)
-                    pepref = ""
-                    for ref_match in re.finditer(r"([^RK]+[RK]?)", referencia_marcada):
-                        ref_pep = ref_match.group(1)
-                        if re.search(r"[a-z]", ref_pep):
-                            pepref = ref_pep
+                    pepref = _reference_peptide(referencia, pos1)
                     if 7 <= len(pep) <= 35:
                         write_fasta(DBSAIDA, np, pep)
                         generated += 1
@@ -301,37 +286,12 @@ def process_indel(
                     continue
                 pos2 = var
                 referencia = aminoacidos
-                seq1 = aminoacidos[:pos1 - 1]
-                seq2 = aminoacidos[pos2:]
-                seq1 += "".join(extra_aas)
-                aminoacidos = seq1 + seq2
-                for match in re.finditer(r"([^RK]+[RK]?)", aminoacidos):
-                    pep = match.group(1)
-                    if not re.search(r"[a-z]+", pep):
-                        continue
-                    if "z" in pep:
-                        pep = _stop_codon(pep)
-                        if not pep:
-                            continue
-                    if re.search(r"[rk]", pep):
-                        pep = _sitio_triptico(pep)
-                    peptideos = list(referencia)
-                    peptideos[pos1 - 1] = peptideos[pos1 - 1].lower()
-                    referencia_marcada = "".join(peptideos)
-                    pepref = ""
-                    for ref_match in re.finditer(r"([^RK]+[RK]?)", referencia_marcada):
-                        ref_pep = ref_match.group(1)
-                        if re.search(r"[a-z]", ref_pep):
-                            pepref = ref_pep
-                    if pep and 7 <= len(pep) <= 35:
-                        write_fasta(DBSAIDA, np, pep)
-                        generated += 1
-                        for p_match in re.finditer(r"([^RK]+[RK]?)", pep, re.IGNORECASE):
-                            p = p_match.group(1)
-                            # Busca a partir do trecho alterado: sequencia repetida antes na proteina nao conta
-                            pep_pos = aminoacidos.find(p, match.start())
-                            write_relation_row(DBRELACAO, np, snp_id, mutacao, pep_pos + 1, p, pepref)
-                        concat_peptideo += pep
+                aminoacidos = aminoacidos[:pos1 - 1] + "".join(extra_aas) + aminoacidos[pos2:]
+                count, piece = _emit_mutated_peptides(
+                    aminoacidos, np, snp_id, mutacao, lambda _: _reference_peptide(referencia, pos1), DBSAIDA, DBRELACAO
+                )
+                generated += count
+                concat_peptideo += piece
 
             # Linha so conta como aceita depois de gerar o peptideo
             if generated:

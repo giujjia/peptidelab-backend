@@ -21,7 +21,7 @@ from app.core.database import get_db
 from app.auth.security import get_current_user_id
 from app.models.job import Job, JobStatus
 from app.schemas.job import JobResponse, MutationType
-from app.services.storage import save_upload_file
+from app.services.storage import ensure_disk_space, save_upload_file
 from app.services.job_summary import caminho_resumo, ler_resumo
 from app.processors import dispatch
 from app.core.references import publicacao_em_andamento
@@ -153,6 +153,7 @@ async def create_job(
     user_id: uuid.UUID = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db)
 ):
+    ensure_disk_space()
     await _travar_cota_do_usuario(db, user_id)
 
     ativos = await db.execute(
@@ -365,6 +366,7 @@ async def guest_analysis(
         raise HTTPException(status_code=400, detail="Invalid input_mode")
     if publicacao_em_andamento():
         raise HTTPException(status_code=503, detail="Reference data is being updated. Try again in a minute.")
+    ensure_disk_space()
 
     # 1. Validação de limites
     content = b""

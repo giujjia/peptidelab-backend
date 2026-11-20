@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import Column, String, DateTime, Enum, Text, Integer, ForeignKey
+from sqlalchemy import Column, String, DateTime, Enum, Integer, ForeignKey
 from sqlalchemy.dialects.postgresql import UUID
 import enum
 from app.core.database import Base

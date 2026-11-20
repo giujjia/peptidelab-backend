@@ -324,100 +324,73 @@ def run_cross_validate(
         cols_b_lower = {c.lower(): c for c in df_b.columns}
         cols_a_lower = {c.lower(): c for c in df_a.columns}
 
+        def find_col(cols_lower, aliases):
+            return next((cols_lower[k] for k in aliases if k in cols_lower), None)
+
+        def paired_cols(aliases):
+            col_b = find_col(cols_b_lower, aliases)
+            col_a = find_col(cols_a_lower, aliases)
+            if not col_b or not col_a:
+                return None, None
+            res_b = col_b if col_b not in df_a.columns else col_b + "_R2"
+            res_a = col_a if col_a not in df_b.columns else col_a + "_R1"
+            if res_b in df_resultado.columns and res_a in df_resultado.columns:
+                return res_b, res_a
+            return None, None
+
         # 0. Exclusao de re-identificacoes (PeptideSequence_MUT != PeptideSequence_WT)
-        seq_col_b = next((cols_b_lower[k] for k in ["peptidesequence", "sequence", "peptide", "seq"] if k in cols_b_lower), None)
-        seq_col_a = next((cols_a_lower[k] for k in ["peptidesequence", "sequence", "peptide", "seq"] if k in cols_a_lower), None)
-        if seq_col_b and seq_col_a:
-            col_b_s = seq_col_b if seq_col_b not in df_a.columns else seq_col_b + "_R2"
-            col_a_s = seq_col_a if seq_col_a not in df_b.columns else seq_col_a + "_R1"
-            if col_b_s in df_resultado.columns and col_a_s in df_resultado.columns:
-                mask = mask & (df_resultado[col_b_s].astype(str).str.strip().str.upper() != df_resultado[col_a_s].astype(str).str.strip().str.upper())
+        col_b_s, col_a_s = paired_cols(["peptidesequence", "sequence", "peptide", "seq"])
+        if col_b_s and col_a_s:
+            mask = mask & (df_resultado[col_b_s].astype(str).str.strip().str.upper() != df_resultado[col_a_s].astype(str).str.strip().str.upper())
 
         # 1. Checagem de Peaks Matched (MUT >= WT)
-        peak_col_b = next((cols_b_lower[k] for k in ["peaks_matched", "peaks", "peaksmatched", "matched_peaks"] if k in cols_b_lower), None)
-        peak_col_a = next((cols_a_lower[k] for k in ["peaks_matched", "peaks", "peaksmatched", "matched_peaks"] if k in cols_a_lower), None)
-        if peak_col_b and peak_col_a:
-            col_b_p = peak_col_b if peak_col_b not in df_a.columns else peak_col_b + "_R2"
-            col_a_p = peak_col_a if peak_col_a not in df_b.columns else peak_col_a + "_R1"
-            if col_b_p in df_resultado.columns and col_a_p in df_resultado.columns:
-                p_b = pd.to_numeric(df_resultado[col_b_p], errors='coerce').fillna(0)
-                p_a = pd.to_numeric(df_resultado[col_a_p], errors='coerce').fillna(0)
-                mask = mask & (p_b >= p_a)
+        col_b_p, col_a_p = paired_cols(["peaks_matched", "peaks", "peaksmatched", "matched_peaks"])
+        if col_b_p and col_a_p:
+            p_b = pd.to_numeric(df_resultado[col_b_p], errors='coerce').fillna(0)
+            p_a = pd.to_numeric(df_resultado[col_a_p], errors='coerce').fillna(0)
+            mask = mask & (p_b >= p_a)
 
         # 2. Checagem de Erro de Massa PPM (|PPM_MUT| <= |PPM_WT|)
-        ppm_col_b = next((cols_b_lower[k] for k in ["ppm", "ppm_error", "mass_error_ppm", "error_ppm"] if k in cols_b_lower), None)
-        ppm_col_a = next((cols_a_lower[k] for k in ["ppm", "ppm_error", "mass_error_ppm", "error_ppm"] if k in cols_a_lower), None)
-        if ppm_col_b and ppm_col_a:
-            col_b_ppm = ppm_col_b if ppm_col_b not in df_a.columns else ppm_col_b + "_R2"
-            col_a_ppm = ppm_col_a if ppm_col_a not in df_b.columns else ppm_col_a + "_R1"
-            if col_b_ppm in df_resultado.columns and col_a_ppm in df_resultado.columns:
-                ppm_b = pd.to_numeric(df_resultado[col_b_ppm], errors='coerce').abs().fillna(float('inf'))
-                ppm_a = pd.to_numeric(df_resultado[col_a_ppm], errors='coerce').abs().fillna(float('inf'))
-                mask = mask & (ppm_b <= ppm_a)
+        col_b_ppm, col_a_ppm = paired_cols(["ppm", "ppm_error", "mass_error_ppm", "error_ppm"])
+        if col_b_ppm and col_a_ppm:
+            ppm_b = pd.to_numeric(df_resultado[col_b_ppm], errors='coerce').abs().fillna(float('inf'))
+            ppm_a = pd.to_numeric(df_resultado[col_a_ppm], errors='coerce').abs().fillna(float('inf'))
+            mask = mask & (ppm_b <= ppm_a)
 
         # 3. Normalizacao de loci e intersecção nao vazia (Loci_MUT & Loci_WT != empty)
-        loc_col_b = next((cols_b_lower[k] for k in ["theproteinlocci", "protein_id", "locus", "proteins"] if k in cols_b_lower), None)
-        loc_col_a = next((cols_a_lower[k] for k in ["theproteinlocci", "protein_id", "locus", "proteins"] if k in cols_a_lower), None)
-        if loc_col_b and loc_col_a:
-            col_b_l = loc_col_b if loc_col_b not in df_a.columns else loc_col_b + "_R2"
-            col_a_l = loc_col_a if loc_col_a not in df_b.columns else loc_col_a + "_R1"
-            if col_b_l in df_resultado.columns and col_a_l in df_resultado.columns:
-                def parse_clean_set(val):
-                    if pd.isna(val):
-                        return set()
-                    parts = str(val).split('|')
-                    return {p.strip().split('.')[0] for p in parts if p.strip() and not p.strip().startswith(('contaminant', 'Reverse', 'decoy'))}
+        col_b_l, col_a_l = paired_cols(["theproteinlocci", "protein_id", "locus", "proteins"])
+        if col_b_l and col_a_l:
+            def parse_clean_set(val):
+                if pd.isna(val):
+                    return set()
+                parts = str(val).split('|')
+                return {p.strip().split('.')[0] for p in parts if p.strip() and not p.strip().startswith(('contaminant', 'Reverse', 'decoy'))}
 
-                s_b = df_resultado[col_b_l].apply(parse_clean_set)
-                s_a = df_resultado[col_a_l].apply(parse_clean_set)
-                # Com referencia, exige intersecao nao vazia; sem referencia o criterio nao se aplica
-                overlap_mask = [
-                    len(sb.intersection(sa)) > 0 if ref else True
-                    for sb, sa, ref in zip(s_b, s_a, tem_ref)
-                ]
-                mask = mask & pd.Series(overlap_mask, index=df_resultado.index)
+            s_b = df_resultado[col_b_l].apply(parse_clean_set)
+            s_a = df_resultado[col_a_l].apply(parse_clean_set)
+            # Com referencia, exige intersecao nao vazia; sem referencia o criterio nao se aplica
+            overlap_mask = [
+                len(sb.intersection(sa)) > 0 if ref else True
+                for sb, sa, ref in zip(s_b, s_a, tem_ref)
+            ]
+            mask = mask & pd.Series(overlap_mask, index=df_resultado.index)
 
         df_filtrado = df_resultado[mask].copy()
 
         # ID Mapping opcional
         if session.dbpepmutref is not None:
             db_cols_lower = {c.lower(): c for c in session.dbpepmutref.columns}
-            seq_col_db = None
-            for cand in ["peptidesequence", "sequence", "peptide", "seq"]:
-                if cand in db_cols_lower:
-                    seq_col_db = db_cols_lower[cand]
-                    break
-            
+            seq_aliases = ["peptidesequence", "sequence", "peptide", "seq"]
+            seq_col_db = find_col(db_cols_lower, seq_aliases)
+
             if seq_col_db:
-                # procura col seq no filtrado
-                # Depois do merge a sequencia do alvo pode ter sufixo _R2
                 res_cols_lower = {c.lower(): c for c in df_filtrado.columns}
-                seq_col_res = None
-                for cand in ["peptidesequence", "sequence", "peptide", "seq"]:
-                    for nome in (cand, cand + "_r2"):
-                        if nome in res_cols_lower:
-                            seq_col_res = res_cols_lower[nome]
-                            break
-                    if seq_col_res:
-                        break
-                
+                seq_col_res = find_col(res_cols_lower, [n for a in seq_aliases for n in (a, a + "_r2")])
+
                 if seq_col_res:
-                    # Mapear Protein Id e SNP
-                    mapping_prot = {}
-                    mapping_snp = {}
-                    
-                    prot_col_db = None
-                    for cand in ["theproteinlocci", "proteinid", "protein_id", "protein", "locus", "id"]:
-                        if cand in db_cols_lower:
-                            prot_col_db = db_cols_lower[cand]
-                            break
-                            
-                    snp_col_db = None
-                    for cand in ["snpid", "snp_id", "snp"]:
-                        if cand in db_cols_lower:
-                            snp_col_db = db_cols_lower[cand]
-                            break
-                            
+                    prot_col_db = find_col(db_cols_lower, ["theproteinlocci", "proteinid", "protein_id", "protein", "locus", "id"])
+                    snp_col_db = find_col(db_cols_lower, ["snpid", "snp_id", "snp"])
+
                     # Peptideo com varias origens lista todas, separadas por '|'
                     if prot_col_db:
                         mapping_prot = mapear_multiplas_origens(session.dbpepmutref, seq_col_db, prot_col_db)

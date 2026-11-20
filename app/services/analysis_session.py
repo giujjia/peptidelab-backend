@@ -9,13 +9,6 @@ from typing import Dict, List, Optional, Any
 
 logger = logging.getLogger(__name__)
 
-# Nomes comuns para cada campo logico
-COLUMN_ALIASES = {
-    "locus": ["locus", "proteinid", "accession", "protein_id", "protein id"],
-    "peptide_sequence": ["peptidesequence", "peptide_sequence", "sequence", "peptide", "peptide sequence"],
-    "protein_locci": ["theproteinlocci", "proteinlocci", "protein_locci", "theprotein locci", "protein"],
-}
-
 # Permite override de STORAGE_PATH em testes
 BASE_STORAGE = os.environ.get("TEST_STORAGE_PATH", "/app/storage")
 SESSIONS_DIR = os.path.join(BASE_STORAGE, "sessions")
@@ -107,14 +100,6 @@ class AnalysisSession:
         self.store.gravar_metadata(key, val)
 
     @property
-    def column_mapping(self) -> Dict[str, Dict[str, str]]:
-        return self._read_metadata("column_mapping", {})
-
-    @column_mapping.setter
-    def column_mapping(self, val: Dict[str, Dict[str, str]]):
-        self._write_metadata("column_mapping", val)
-
-    @property
     def hidden_columns(self) -> Dict[str, List[str]]:
         return self._read_metadata("hidden_columns", {})
 
@@ -189,27 +174,6 @@ class AnalysisSession:
         if "error" in first_page:
             return None
         return {"columns": first_page["all_columns"], "row_count": first_page["total_rows"]}
-
-def detectar_colunas(sheets: Dict[str, pd.DataFrame]) -> Dict[str, Dict[str, Optional[str]]]:
-    """Auto-detecta colunas chave em cada sheet"""
-    resultado = {}
-
-    for sheet_name, df in sheets.items():
-        colunas_lower = {c.lower().replace(" ", "").replace("_", ""): c for c in df.columns}
-        detectado = {}
-
-        for campo_logico, aliases in COLUMN_ALIASES.items():
-            match = None
-            for alias in aliases:
-                normalizado = alias.lower().replace(" ", "").replace("_", "")
-                if normalizado in colunas_lower:
-                    match = colunas_lower[normalizado]
-                    break
-            detectado[campo_logico] = match
-
-        resultado[sheet_name.lower()] = detectado
-
-    return resultado
 
 def _caminho_sessao(session_id: Any) -> Optional[str]:
     """Retorna o caminho do SQLite da sessao ou None se o ID nao for seguro

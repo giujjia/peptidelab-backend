@@ -114,9 +114,9 @@ class TestSessionRoutesRejectTraversal(unittest.TestCase):
 
     def test_rotas_json_retornam_404_e_preservam_sentinela(self):
         chamadas = [
-            ("/api/v1/analysis/confirm-mapping", {"session_id": "../outside", "mapping": {}}),
             ("/api/v1/analysis/toggle-columns", {"session_id": "../outside", "sheet_name": "x", "hidden_columns": []}),
             ("/api/v1/analysis/connect-job", {"session_id": "../outside", "job_id": str(uuid.uuid4())}),
+            ("/api/v1/analysis/disconnect-job", {"session_id": "../outside"}),
         ]
         for rota, corpo in chamadas:
             with self.subTest(rota=rota):

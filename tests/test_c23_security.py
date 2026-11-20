@@ -150,3 +150,19 @@ class TestC23Security(unittest.TestCase):
             self.assertEqual(second.status_code, 400, second.text)
             self.assertIn("saved jobs", second.json()["detail"])
             self.assertIn("14 days", second.json()["detail"])
+
+    def test_disk_circuit_breaker_returns_507_at_95_percent(self):
+        client = TestClient(app)
+        fake_usage = SimpleNamespace(total=1000, used=960, free=40)
+        with mock.patch("app.services.storage.shutil.disk_usage", return_value=(fake_usage.total, fake_usage.used, fake_usage.free)):
+            resp = client.post(
+                "/api/v1/analysis/upload",
+                files={"files": ("data.csv", b"a,b\n1,2\n", "text/csv")},
+            )
+            self.assertEqual(resp.status_code, 507, resp.text)
+
+            guest = client.post(
+                "/api/v1/jobs/guest",
+                data={"mutation_type": "missense", "input_mode": "text", "input_text": "NP_0001.1:p.Arg1His"},
+            )
+            self.assertEqual(guest.status_code, 507, guest.text)

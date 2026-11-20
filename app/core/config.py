@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     JOBS_MAX_SAVED_USER: int = 50
     JOB_OUTPUT_RESERVE_FACTOR: int = 3
     JOB_RETENTION_DAYS: int = 14
+    DISK_BLOCK_THRESHOLD_PERCENT: float = 95.0
 
     # Resend & Email Limits Configuration
     RESEND_API_KEY: str = ""

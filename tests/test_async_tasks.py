@@ -129,8 +129,8 @@ class TestSprint4(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(df_rec.iloc[0]["col1"], 1)
 
         # Alterar metadata
-        session_rec.column_mapping = {"sheet1": {"col1": "locus"}}
-        self.assertEqual(session_rec.column_mapping["sheet1"]["col1"], "locus")
+        session_rec.hidden_columns = {"sheet1": ["col1"]}
+        self.assertEqual(session_rec.hidden_columns["sheet1"], ["col1"])
 
         # Modificar last_accessed_at para forcar expiracao pelo TTL
         session_rec.last_accessed_at = session_rec.last_accessed_at - 2000

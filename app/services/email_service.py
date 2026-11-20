@@ -106,6 +106,37 @@ def enviar_email_sync(
     logger.info(f"[EMAIL AUDIT] Status={status_log} | Reason={reason} | Provider={provider}")
     return sucesso
 
+def _render_email(
+    heading: str,
+    body_html: str,
+    cta_label: str,
+    link: str,
+    footer_html: str,
+    heading_color: str = "#1a1540",
+) -> str:
+    return f"""
+    <!DOCTYPE html>
+    <html>
+    <head><meta charset="utf-8"></head>
+    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
+        <div style="background-color: #1a1540; padding: 20px; text-align: center; border-radius: 8px 8px 0 0;">
+            <h1 style="color: #ffffff; margin: 0; font-size: 24px;">PeptideLab</h1>
+        </div>
+        <div style="border: 1px solid #e2e8f0; border-top: none; padding: 30px; border-radius: 0 0 8px 8px; background-color: #ffffff;">
+            <h2 style="color: {heading_color}; margin-top: 0;">{heading}</h2>
+            <p>Hello,</p>
+            {body_html}
+            <div style="text-align: center; margin: 30px 0;">
+                <a href="{link}" style="background-color: #5248A2; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">{cta_label}</a>
+            </div>
+            <p style="font-size: 13px; color: #64748b;">Or copy and paste the following link into your browser:<br><a href="{link}" style="color: #5248A2;">{link}</a></p>
+            {footer_html}
+        </div>
+    </body>
+    </html>
+    """
+
+
 async def enviar_email_verificacao(db: AsyncSession, destinatario: str, token: str, reason: str = "register") -> bool:
     link = f"{settings.FRONTEND_URL}/verify-email?token={token}"
     assunto = "Confirm your email address — PeptideLab"
@@ -118,27 +149,13 @@ async def enviar_email_verificacao(db: AsyncSession, destinatario: str, token: s
         f"This link is valid for {settings.EMAIL_VERIFICATION_TOKEN_EXPIRY_HOURS} hours. If you did not create this account, you can safely ignore this message."
     )
 
-    html_content = f"""
-    <!DOCTYPE html>
-    <html>
-    <head><meta charset="utf-8"></head>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
-        <div style="background-color: #1a1540; padding: 20px; text-align: center; border-radius: 8px 8px 0 0;">
-            <h1 style="color: #ffffff; margin: 0; font-size: 24px;">PeptideLab</h1>
-        </div>
-        <div style="border: 1px solid #e2e8f0; border-top: none; padding: 30px; border-radius: 0 0 8px 8px; background-color: #ffffff;">
-            <h2 style="color: #1a1540; margin-top: 0;">Email Confirmation</h2>
-            <p>Hello,</p>
-            <p>Your account on <strong>PeptideLab</strong> was created successfully. To activate it and access the platform, please confirm your email address by clicking the button below:</p>
-            <div style="text-align: center; margin: 30px 0;">
-                <a href="{link}" style="background-color: #5248A2; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">Confirm My Email</a>
-            </div>
-            <p style="font-size: 13px; color: #64748b;">Or copy and paste the following link into your browser:<br><a href="{link}" style="color: #5248A2;">{link}</a></p>
-            <p style="font-size: 13px; color: #64748b;">This link is valid for {settings.EMAIL_VERIFICATION_TOKEN_EXPIRY_HOURS} hours. If you did not create an account on PeptideLab, you can safely ignore this email.</p>
-        </div>
-    </body>
-    </html>
-    """
+    html_content = _render_email(
+        heading="Email Confirmation",
+        body_html="<p>Your account on <strong>PeptideLab</strong> was created successfully. To activate it and access the platform, please confirm your email address by clicking the button below:</p>",
+        cta_label="Confirm My Email",
+        link=link,
+        footer_html=f'<p style="font-size: 13px; color: #64748b;">This link is valid for {settings.EMAIL_VERIFICATION_TOKEN_EXPIRY_HOURS} hours. If you did not create an account on PeptideLab, you can safely ignore this email.</p>',
+    )
 
     tipo = "resend" if reason == "resend" else "register"
     return await enviar_email(db, destinatario, assunto, html_content, text_content, reason=reason, tipo_envio=tipo)
@@ -155,27 +172,13 @@ async def enviar_email_recuperacao(db: AsyncSession, destinatario: str, token: s
         f"This link is valid for 15 minutes. If you did not request a password reset, no action is required."
     )
 
-    html_content = f"""
-    <!DOCTYPE html>
-    <html>
-    <head><meta charset="utf-8"></head>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
-        <div style="background-color: #1a1540; padding: 20px; text-align: center; border-radius: 8px 8px 0 0;">
-            <h1 style="color: #ffffff; margin: 0; font-size: 24px;">PeptideLab</h1>
-        </div>
-        <div style="border: 1px solid #e2e8f0; border-top: none; padding: 30px; border-radius: 0 0 8px 8px; background-color: #ffffff;">
-            <h2 style="color: #1a1540; margin-top: 0;">Password Reset</h2>
-            <p>Hello,</p>
-            <p>We received a request to reset the password for your <strong>PeptideLab</strong> account. Click the button below to set a new password:</p>
-            <div style="text-align: center; margin: 30px 0;">
-                <a href="{link}" style="background-color: #5248A2; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">Reset My Password</a>
-            </div>
-            <p style="font-size: 13px; color: #64748b;">Or copy and paste the following link into your browser:<br><a href="{link}" style="color: #5248A2;">{link}</a></p>
-            <p style="font-size: 13px; color: #64748b;">This link is valid for 15 minutes. If you did not request a password reset, your password will remain unchanged.</p>
-        </div>
-    </body>
-    </html>
-    """
+    html_content = _render_email(
+        heading="Password Reset",
+        body_html="<p>We received a request to reset the password for your <strong>PeptideLab</strong> account. Click the button below to set a new password:</p>",
+        cta_label="Reset My Password",
+        link=link,
+        footer_html='<p style="font-size: 13px; color: #64748b;">This link is valid for 15 minutes. If you did not request a password reset, your password will remain unchanged.</p>',
+    )
 
     return await enviar_email(db, destinatario, assunto, html_content, text_content, reason="password_reset")
 
@@ -227,32 +230,20 @@ def _conteudo_conclusao(sheet_name: str, total_linhas: int, task_id, job_id, ses
         f"Best regards,\nPeptideLab Team"
     )
 
-    html_content = f"""
-    <!DOCTYPE html>
-    <html>
-    <head><meta charset="utf-8"></head>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
-        <div style="background-color: #1a1540; padding: 20px; text-align: center; border-radius: 8px 8px 0 0;">
-            <h1 style="color: #ffffff; margin: 0; font-size: 24px;">PeptideLab</h1>
-        </div>
-        <div style="border: 1px solid #e2e8f0; border-top: none; padding: 30px; border-radius: 0 0 8px 8px; background-color: #ffffff;">
-            <h2 style="color: #1a1540; margin-top: 0;">Analysis Completed</h2>
-            <p>Hello,</p>
-            <p>The <strong>ESM-1v</strong> pathogenicity scoring for dataset <strong>{sheet_html}</strong> has finished successfully.</p>
-            <p style="background-color: #f8fafc; padding: 12px; border-radius: 6px; border: 1px solid #e2e8f0;">
-                📊 <strong>Total mutations processed:</strong> {total_linhas}
-            </p>
-            <div style="text-align: center; margin: 30px 0;">
-                <a href="{link}" style="background-color: #5248A2; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">View Results on PeptideLab</a>
-            </div>
-            <p style="font-size: 13px; color: #64748b;">Or copy and paste the following link into your browser:<br><a href="{link}" style="color: #5248A2;">{link}</a></p>
-            <p style="font-size: 12px; color: #94a3b8; border-top: 1px solid #e2e8f0; padding-top: 12px; margin-top: 24px;">
-                ⚠️ <em>Notice: your analysis session is kept for 24 hours after the task finishes. We recommend exporting your results within that period.</em>
-            </p>
-        </div>
-    </body>
-    </html>
-    """
+    html_content = _render_email(
+        heading="Analysis Completed",
+        body_html=(
+            f"<p>The <strong>ESM-1v</strong> pathogenicity scoring for dataset <strong>{sheet_html}</strong> has finished successfully.</p>"
+            f'<p style="background-color: #f8fafc; padding: 12px; border-radius: 6px; border: 1px solid #e2e8f0;">'
+            f"📊 <strong>Total mutations processed:</strong> {total_linhas}</p>"
+        ),
+        cta_label="View Results on PeptideLab",
+        link=link,
+        footer_html=(
+            '<p style="font-size: 12px; color: #94a3b8; border-top: 1px solid #e2e8f0; padding-top: 12px; margin-top: 24px;">'
+            "⚠️ <em>Notice: your analysis session is kept for 24 hours after the task finishes. We recommend exporting your results within that period.</em></p>"
+        ),
+    )
     return assunto, html_content, text_content, idempotency_key
 
 
@@ -271,30 +262,18 @@ def _conteudo_falha(sheet_name: str, task_id, job_id, session_id):
         f"Best regards,\nPeptideLab Team"
     )
 
-    html_content = f"""
-    <!DOCTYPE html>
-    <html>
-    <head><meta charset="utf-8"></head>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
-        <div style="background-color: #1a1540; padding: 20px; text-align: center; border-radius: 8px 8px 0 0;">
-            <h1 style="color: #ffffff; margin: 0; font-size: 24px;">PeptideLab</h1>
-        </div>
-        <div style="border: 1px solid #e2e8f0; border-top: none; padding: 30px; border-radius: 0 0 8px 8px; background-color: #ffffff;">
-            <h2 style="color: #c53030; margin-top: 0;">Analysis Unsuccessful</h2>
-            <p>Hello,</p>
-            <p>The <strong>ESM-1v</strong> pathogenicity scoring for dataset <strong>{sheet_html}</strong> could not be completed.</p>
-            <p style="background-color: #fff5f5; padding: 12px; border-radius: 6px; border: 1px solid #fed7d7; color: #c53030;">
-                The task encountered an error during execution and could not be finalized. No partial results were persisted.
-            </p>
-            <div style="text-align: center; margin: 30px 0;">
-                <a href="{link}" style="background-color: #5248A2; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">Open PeptideLab</a>
-            </div>
-            <p style="font-size: 13px; color: #64748b;">Or copy and paste the following link into your browser:<br><a href="{link}" style="color: #5248A2;">{link}</a></p>
-            <p style="font-size: 13px; color: #64748b;">Please review your input columns and sequence data in the application and try running the analysis again.</p>
-        </div>
-    </body>
-    </html>
-    """
+    html_content = _render_email(
+        heading="Analysis Unsuccessful",
+        heading_color="#c53030",
+        body_html=(
+            f"<p>The <strong>ESM-1v</strong> pathogenicity scoring for dataset <strong>{sheet_html}</strong> could not be completed.</p>"
+            '<p style="background-color: #fff5f5; padding: 12px; border-radius: 6px; border: 1px solid #fed7d7; color: #c53030;">'
+            "The task encountered an error during execution and could not be finalized. No partial results were persisted.</p>"
+        ),
+        cta_label="Open PeptideLab",
+        link=link,
+        footer_html='<p style="font-size: 13px; color: #64748b;">Please review your input columns and sequence data in the application and try running the analysis again.</p>',
+    )
     return assunto, html_content, text_content, idempotency_key
 
 
