@@ -2,7 +2,7 @@ import re
 import logging
 from app.processors.utils import (
     MOTIVO_FORMATO, linha_ignoravel,
-    CODON_TABLE, parse_hgvs_input_line, write_fasta,
+    collect_hgvs_bases, parse_hgvs_input_line, translate_orf, write_fasta,
     load_transcripts_versioned, load_nm_cds_versioned, resolve_transcript
 )
 
@@ -86,20 +86,6 @@ def aplicar_hgvs_cdna(nucleotides: str, orf: int, hgvs: str):
     return nucleotides[:inicio] + novas + nucleotides[fim:], len(trecho), len(novas)
 
 
-def _translate(nucleotides: str, orf: int) -> str:
-    """Traduz do orf ate o primeiro stop"""
-    protein = ""
-    for i in range(orf, len(nucleotides) - 2, 3):
-        codon = nucleotides[i:i + 3].upper()
-        if codon in CODON_TABLE:
-            if CODON_TABLE[codon] == "STOP":
-                break
-            protein += CODON_TABLE[codon]
-        else:
-            break
-    return protein
-
-
 def process_frameshift(
     input_file: str,
     ref_fasta_nm: str,
@@ -113,8 +99,9 @@ def process_frameshift(
     Gera 3 saidas: frameshift puro, inframe e extensao C-terminal.
     Retorna resumo com linhas aceitas, rejeitadas e substituicoes de versao NM
     """
-    nm_cds = load_nm_cds_versioned(nm_cds_path)
-    transcritos = load_transcripts_versioned(ref_fasta_nm)
+    target_bases = collect_hgvs_bases(input_file)
+    nm_cds = load_nm_cds_versioned(nm_cds_path, target_bases=target_bases)
+    transcritos = load_transcripts_versioned(ref_fasta_nm, target_bases=target_bases)
     resumo = {"aceitas": 0, "rejeitadas": [], "substituicoes": []}
 
     with open(input_file, "r") as src, \
@@ -132,30 +119,30 @@ def process_frameshift(
 
             escolha = resolve_transcript(acc, transcritos, nm_cds)
             if escolha is None:
-                resumo["rejeitadas"].append((linha, f"transcrito {acc} sem sequencia ou CDS na referencia"))
+                resumo["rejeitadas"].append((linha, f"transcript {acc} has no sequence or CDS in reference"))
                 continue
             if escolha["substituida"]:
                 resumo["substituicoes"].append(
-                    (linha, f"{acc} ausente na referencia; usada a versao {acc.split('.')[0]}.{escolha['usada']}")
+                    (linha, f"{acc} not found in reference; used version {acc.split('.')[0]}.{escolha['usada']}")
                 )
 
             np_id, cds_start, cds_end = escolha["cds"]
             nucleotides = escolha["sequencia"]
             if cds_start < 1 or cds_end < cds_start or cds_end > len(nucleotides):
-                resumo["rejeitadas"].append((linha, f"CDS {cds_start}-{cds_end} fora do transcrito ({len(nucleotides)} nt)"))
+                resumo["rejeitadas"].append((linha, f"CDS {cds_start}-{cds_end} out of transcript bounds ({len(nucleotides)} nt)"))
                 continue
             orf = cds_start - 1
             ref_protein_len = (cds_end - cds_start) // 3
 
             aplicada = aplicar_hgvs_cdna(nucleotides, orf, hgvs)
             if aplicada is None:
-                resumo["rejeitadas"].append((linha, "variante invalida, fora do transcrito ou bases declaradas divergentes"))
+                resumo["rejeitadas"].append((linha, "invalid variant, out of transcript bounds, or declared bases do not match reference"))
                 continue
             sequence, removidas, inseridas = aplicada
             is_inframe = (inseridas - removidas) % 3 == 0
             resumo["aceitas"] += 1
 
-            protein = _translate(sequence, orf)
+            protein = translate_orf(sequence, orf)
 
             is_ext = (not is_inframe) and (len(protein) > ref_protein_len)
 

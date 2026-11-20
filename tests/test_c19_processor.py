@@ -12,7 +12,8 @@ from app.processors.stoploss import process_stoploss  # noqa: E402
 
 class TestResumoDoProcessor:
     def test_linha_fora_do_formato_entra_nas_rejeitadas(self, tmp_path):
-        (tmp_path / "np.fasta").write_text(">NP_1.1\nMEEPQ\n")
+        # Proteina sem R ou K: o peptideo e a proteina inteira, dentro de 7 a 35 aa
+        (tmp_path / "np.fasta").write_text(">NP_1.1\nMEEPQSDPSVEPPLSQETF\n")
         (tmp_path / "in.txt").write_text("# comentario\n\nNP_1.1:p.Glu2Ala\nisto nao e hgvs\n")
         saidas = [str(tmp_path / n) for n in ("o.fa", "r.tsv", "d.fa")]
         resumo = process_missense(str(tmp_path / "in.txt"), str(tmp_path / "np.fasta"), *saidas)
@@ -31,5 +32,5 @@ class TestResumoDoProcessor:
         assert resumo["aceitas"] == gerados
         assert resumo["aceitas"] + len(resumo["rejeitadas"]) == 3
         motivos = dict(resumo["rejeitadas"])
-        assert motivos["NM_1.1:c.7G>C"] == "base declarada diverge da referencia"
-        assert motivos["NM_1.1:c.8A>G"] == "variante nao remove o codon de parada"
+        assert motivos["NM_1.1:c.7G>C"] == "declared base does not match reference"
+        assert motivos["NM_1.1:c.8A>G"] == "variant does not remove the stop codon"

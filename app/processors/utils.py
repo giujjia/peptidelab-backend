@@ -34,7 +34,30 @@ def codigo_aminoacido(aa: str):
 
 
 # Motivo padrao para linha que nao segue a sintaxe aceita pelo processador
-MOTIVO_FORMATO = "linha fora do formato esperado"
+MOTIVO_FORMATO = "line does not match expected format"
+# Linha valida que nao gerou peptideo dentro da faixa detectavel
+REASON_NO_PEPTIDE = "no tryptic peptide of 7 to 35 aa contains the variant"
+
+# Residuos padrao em uma letra; Z marca o codon de parada neste projeto
+STANDARD_AMINO_ACIDS = set("ACDEFGHIKLMNPQRSTVWY")
+
+
+def hgvs_residues(text: str) -> Optional[str]:
+    """Residuos em uma letra maiuscula para 'Gly', 'GlyAla', 'gly', 'G', 'GA', 'Ter' ou '*'; None se invalido
+
+    Tres letras tem precedencia, como recomenda o HGVS; parada vira Z
+    """
+    text = (text or "").strip()
+    if not text:
+        return None
+    if len(text) % 3 == 0:
+        triplets = [text[i:i + 3].capitalize() for i in range(0, len(text), 3)]
+        if all(t in amino_hash for t in triplets):
+            return "".join(amino_hash[t] for t in triplets).upper()
+    letters = text.upper().replace("*", "Z")
+    if all(c in STANDARD_AMINO_ACIDS or c == "Z" for c in letters):
+        return letters
+    return None
 
 
 def linha_ignoravel(lin: str) -> bool:
@@ -52,32 +75,85 @@ def accession_version(accession: str) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
-def load_transcripts_versioned(path: str) -> Dict[str, Dict[Optional[int], str]]:
+def collect_hgvs_bases(input_file: str) -> set:
+    bases = set()
+    with open(input_file, "r") as f:
+        for raw in f:
+            acc, hgvs, _ = parse_hgvs_input_line(raw)
+            if acc and hgvs:
+                bases.add(strip_version(acc))
+    return bases
+
+
+def load_proteins_fasta(path: str, target_bases: Optional[set] = None) -> Dict[str, str]:
+    result: Dict[str, str] = {}
+    current = None
+    chunks = []
+    with open(path, "r") as f:
+        if target_bases is not None and not target_bases:
+            return result
+        for lin in f:
+            lin = lin.strip().replace("\r", "")
+            if not lin:
+                continue
+            if lin.startswith(">"):
+                if current is not None:
+                    result[current] = "".join(chunks)
+                head = lin.split("|")
+                if len(head) > 3:
+                    idnp = head[3].split(".")[0]
+                else:
+                    parts = lin.split()
+                    idnp = parts[0][1:].split(".")[0] if parts else ""
+                if target_bases is not None and idnp not in target_bases:
+                    current = None
+                    chunks = []
+                else:
+                    current = idnp
+                    chunks = []
+            elif current is not None:
+                chunks.append(lin)
+    if current is not None:
+        result[current] = "".join(chunks)
+    return result
+
+
+def load_transcripts_versioned(path: str, target_bases: Optional[set] = None) -> Dict[str, Dict[Optional[int], str]]:
     """Carrega FASTA de transcritos separando cada versao: base -> {versao: sequencia}"""
     result: Dict[str, Dict[Optional[int], str]] = {}
     atual = None
+    chunks = []
     with open(path, "r") as f:
+        if target_bases is not None and not target_bases:
+            return result
         for line in f:
             line = line.strip().replace("\r", "")
             if not line:
                 continue
             if line.startswith(">"):
+                if atual is not None:
+                    result.setdefault(atual[0], {})[atual[1]] = "".join(chunks)
                 header = line[1:].split()
                 atual = None
+                chunks = []
                 if header:
                     base = strip_version(header[0])
-                    versao = accession_version(header[0])
-                    result.setdefault(base, {})[versao] = ""
-                    atual = (base, versao)
+                    if target_bases is None or base in target_bases:
+                        versao = accession_version(header[0])
+                        atual = (base, versao)
             elif atual is not None:
-                result[atual[0]][atual[1]] += line
+                chunks.append(line)
+    if atual is not None:
+        result.setdefault(atual[0], {})[atual[1]] = "".join(chunks)
     return result
 
 
-def load_nm_cds_versioned(path: str) -> Dict[str, Dict[Optional[int], Tuple[str, int, int]]]:
+def load_nm_cds_versioned(path: str, target_bases: Optional[set] = None) -> Dict[str, Dict[Optional[int], Tuple[str, int, int]]]:
     """Carrega posicoes CDS por versao: base -> {versao: (np, cds_start, cds_end)}"""
     result: Dict[str, Dict[Optional[int], Tuple[str, int, int]]] = {}
     with open(path, "r", encoding="utf-8") as fh:
+        if target_bases is not None and not target_bases:
+            return result
         for line in fh:
             line = line.strip()
             if not line or line.startswith("NM\t"):
@@ -85,14 +161,28 @@ def load_nm_cds_versioned(path: str) -> Dict[str, Dict[Optional[int], Tuple[str,
             parts = line.split("\t")
             if len(parts) < 4:
                 continue
+            acc = parts[0].strip()
+            base = strip_version(acc)
+            if target_bases is not None and base not in target_bases:
+                continue
             try:
                 cds_start = int(parts[2])
                 cds_end = int(parts[3])
             except ValueError:
                 continue
-            acc = parts[0].strip()
-            result.setdefault(strip_version(acc), {})[accession_version(acc)] = (parts[1].strip(), cds_start, cds_end)
+            result.setdefault(base, {})[accession_version(acc)] = (parts[1].strip(), cds_start, cds_end)
     return result
+
+
+def translate_orf(nucleotides: str, orf: int) -> str:
+    protein = []
+    for i in range(orf, len(nucleotides) - 2, 3):
+        codon = nucleotides[i:i + 3].upper()
+        aa = CODON_TABLE.get(codon)
+        if not aa or aa == "STOP":
+            break
+        protein.append(aa)
+    return "".join(protein)
 
 
 def resolve_transcript(accession: str, transcritos: dict, cds: dict) -> Optional[dict]:
@@ -155,7 +245,8 @@ def parse_hgvs_input_line(line: str) -> Tuple[Optional[str], Optional[str], Opti
     if not line:
         return None, None, None
 
-    parts = [p.strip() for p in re.split(r'[\t,]+', line) if p.strip()]
+    # rsID pode vir antes ou depois do HGVS separado por tabulacao, virgula ou espaco
+    parts = [p.strip() for p in re.split(r'[\s,]+', line) if p.strip()]
     if not parts:
         return None, None, None
 

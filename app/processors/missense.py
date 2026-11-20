@@ -1,9 +1,9 @@
 import re
 import logging
 from app.processors.utils import (
-    MOTIVO_FORMATO, linha_ignoravel,
-    amino_hash, codigo_aminoacido, parse_hgvs_input_line, write_fasta, write_relation_header,
-    write_relation_row
+    MOTIVO_FORMATO, REASON_NO_PEPTIDE, linha_ignoravel, hgvs_residues,
+    codigo_aminoacido, load_proteins_fasta, parse_hgvs_input_line, write_fasta,
+    write_relation_header, write_relation_row
 )
 
 logger = logging.getLogger(__name__)
@@ -54,23 +54,13 @@ def _parse_missense_line(lin: str):
     return None
 
 def process_missense(input_file: str, ref_fasta: str, output_fasta: str, output_tsv: str, dbfinal_path: str):
-    hash_proteinas = {}
-    idnp = None
-
-    with open(ref_fasta, 'r') as f:
+    target_bases = set()
+    with open(input_file, "r") as f:
         for lin in f:
-            lin = lin.strip().replace('\r', '')
-            if lin.startswith(">"):
-                head = lin.split("|")
-                if len(head) > 3:
-                    idnp = head[3].split('.')[0]
-                else:
-                    parts = lin.split()
-                    idnp = parts[0][1:].split('.')[0]
-                hash_proteinas[idnp] = ""
-            else:
-                if idnp is not None:
-                    hash_proteinas[idnp] += lin
+            parsed = _parse_missense_line(lin)
+            if parsed:
+                target_bases.add(parsed[0])
+    hash_proteinas = load_proteins_fasta(ref_fasta, target_bases=target_bases)
 
     concat_peptideo = ""
     prev_id = None
@@ -92,70 +82,82 @@ def process_missense(input_file: str, ref_fasta: str, output_fasta: str, output_
             id_, snp, ref, pos, alt, mutacao = parsed
 
             if id_ not in hash_proteinas:
-                resumo["rejeitadas"].append((lin.strip(), f"proteina {id_} ausente na referencia"))
+                resumo["rejeitadas"].append((lin.strip(), f"protein {id_} not found in reference"))
                 continue
             aminoacidos = hash_proteinas[id_].upper()
             if pos > len(aminoacidos) or pos < 1:
-                resumo["rejeitadas"].append((lin.strip(), f"posicao {pos} fora da proteina ({len(aminoacidos)} aa)"))
+                resumo["rejeitadas"].append((lin.strip(), f"position {pos} out of protein bounds ({len(aminoacidos)} aa)"))
                 continue
             ref_codigo = codigo_aminoacido(ref)
             if ref_codigo is None or ref_codigo != aminoacidos[pos - 1]:
                 resumo["rejeitadas"].append(
-                    (lin.strip(), f"WT informado {ref or '?'} difere da referencia {aminoacidos[pos - 1]} na posicao {pos}")
+                    (lin.strip(), f"declared WT {ref or '?'} does not match reference {aminoacidos[pos - 1]} at position {pos}")
                 )
                 continue
-            resumo["aceitas"] += 1
+            # Um unico residuo valido; codigo desconhecido ou em caixa trocada nao entra literal na proteina
+            alt_code = hgvs_residues(alt)
+            if alt_code is None or len(alt_code) != 1:
+                resumo["rejeitadas"].append((lin.strip(), f"mutant allele {alt or '?'} is not a valid amino acid"))
+                continue
+            if alt_code == ref_codigo:
+                resumo["rejeitadas"].append((lin.strip(), "synonymous variant does not change the peptide"))
+                continue
+            reason = REASON_NO_PEPTIDE
 
-            if id_ in hash_proteinas:
+            aminoacidos_mut = aminoacidos[:pos - 1] + alt_code + aminoacidos[pos:]
 
-                alt_code = amino_hash.get(alt, alt).upper()
-                if alt_code in ['Z', '*', 'TER']:
-                    alt_code = 'Z'
+            # Tryptic digestion with Proline rule
+            peptides = []
+            start = 0
+            for i in range(len(aminoacidos_mut)):
+                if aminoacidos_mut[i] in ['R', 'K']:
+                    if i + 1 < len(aminoacidos_mut) and aminoacidos_mut[i+1] == 'P':
+                        continue
+                    peptides.append((aminoacidos_mut[start:i+1], start))
+                    start = i + 1
+            if start < len(aminoacidos_mut):
+                peptides.append((aminoacidos_mut[start:], start))
 
-                aminoacidos_mut = aminoacidos[:pos - 1] + alt_code + aminoacidos[pos:]
+            # Find the mutated peptide
+            for pep_seq, pep_start in peptides:
+                pep_end = pep_start + len(pep_seq)
 
-                # Tryptic digestion with Proline rule
-                peptides = []
-                start = 0
-                for i in range(len(aminoacidos_mut)):
-                    if aminoacidos_mut[i] in ['R', 'K']:
-                        if i + 1 < len(aminoacidos_mut) and aminoacidos_mut[i+1] == 'P':
-                            continue
-                        peptides.append((aminoacidos_mut[start:i+1], start))
-                        start = i + 1
-                if start < len(aminoacidos_mut):
-                    peptides.append((aminoacidos_mut[start:], start))
+                # Se a mutacao ocorreu dentro desse peptideo
+                if pep_start <= pos - 1 < pep_end:
+                    pepmutado = pep_seq
 
-                # Find the mutated peptide
-                for pep_seq, pep_start in peptides:
-                    pep_end = pep_start + len(pep_seq)
-                    
-                    # Se a mutacao ocorreu dentro desse peptideo
-                    if pep_start <= pos - 1 < pep_end:
-                        pepmutado = pep_seq
-                        
-                        # Handle stop codon truncation
-                        if 'Z' in pepmutado:
-                            z_index = pepmutado.index('Z')
-                            pepmutado = pepmutado[:z_index]
-                            if len(pepmutado) == 0:
-                                break
-                        
-                        if 7 <= len(pepmutado) <= 35:
-                            pepref = aminoacidos[pep_start:pep_start+len(pepmutado)]
-                            
-                            write_fasta(DBSAIDA, id_, pepmutado)
+                    # Handle stop codon truncation
+                    if 'Z' in pepmutado:
+                        z_index = pepmutado.index('Z')
+                        pepmutado = pepmutado[:z_index]
+                        if len(pepmutado) == 0:
+                            reason = "stop codon at the start of the peptide"
+                            break
 
-                            if prev_id and prev_id != id_:
-                                write_fasta(DBFINAL, prev_id, concat_peptideo)
-                                concat_peptideo = ""
+                    if 7 <= len(pepmutado) <= 35:
+                        reason = None
+                        pepref = aminoacidos[pep_start:pep_start+len(pepmutado)]
 
-                            prev_id = id_
-                            concat_peptideo += pepmutado
+                        write_fasta(DBSAIDA, id_, pepmutado)
 
-                            write_relation_row(DBRELACAO, id_, snp, mutacao, pep_start + 1, pepmutado, pepref)
-                        
-                        break
+                        if prev_id and prev_id != id_:
+                            write_fasta(DBFINAL, prev_id, concat_peptideo)
+                            concat_peptideo = ""
+
+                        prev_id = id_
+                        concat_peptideo += pepmutado
+
+                        write_relation_row(DBRELACAO, id_, snp, mutacao, pep_start + 1, pepmutado, pepref)
+                    else:
+                        reason = f"tryptic peptide length {len(pepmutado)} aa is outside 7 to 35"
+
+                    break
+
+            # Linha so conta como aceita depois de gerar o peptideo
+            if reason:
+                resumo["rejeitadas"].append((lin.strip(), reason))
+            else:
+                resumo["aceitas"] += 1
 
         if prev_id:
             write_fasta(DBFINAL, prev_id, concat_peptideo)

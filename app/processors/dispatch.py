@@ -2,13 +2,28 @@
 
 Usado pelo worker (Job), pelo modo visitante e pelos exemplos, que antes repetiam esta logica
 """
+import contextlib
 import os
+import threading
 from typing import Callable, Dict, Optional, Tuple
+from fastapi import HTTPException
 
 from app.core.references import leitura_de_referencias
 
 from app.schemas.job import MutationType
 from app.services.job_summary import gravar_resumo
+
+_SYNC_PROCESSOR_SEM = threading.BoundedSemaphore(2)
+
+
+@contextlib.contextmanager
+def sync_processor_slot():
+    if not _SYNC_PROCESSOR_SEM.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail="Processor is busy. Please try again in a moment.")
+    try:
+        yield
+    finally:
+        _SYNC_PROCESSOR_SEM.release()
 
 # Sufixo de cada saida por tipo de mutacao, na ordem dos argumentos do processador
 SAIDAS = {
@@ -34,7 +49,7 @@ def executar(
     """
     tipo = MutationType(mutation_type)
     if tipo not in SAIDAS:
-        raise ValueError(f"Mutation type nao suportado: {mutation_type}")
+        raise ValueError(f"Unsupported mutation type: {mutation_type}")
     saidas = {nome: f"{base_out}{sufixo}" for nome, sufixo in SAIDAS[tipo]}
     caminhos = [saidas[nome] for nome, _ in SAIDAS[tipo]]
     # Referencias lidas de um unico conjunto publicado, sem troca no meio do processamento
