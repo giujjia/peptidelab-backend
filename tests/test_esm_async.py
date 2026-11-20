@@ -59,8 +59,8 @@ class TestEsmAsync(unittest.IsolatedAsyncioTestCase):
             await conn.run_sync(Base.metadata.drop_all)
 
     @patch("app.api.routes.analysis._TORCH_AVAILABLE", True)
-    async def test_run_esm1v_anonimo_limite_10_linhas_sucesso(self):
-        """Anonimo com 5 linhas deve receber 202 Accepted"""
+    async def test_run_esm1v_anonimo_bloqueio_403_mesmo_poucas_linhas(self):
+        """Guest users cannot run ESM-1v even with 5 rows"""
         df = pd.DataFrame({
             "seq": ["MEEPQSDPSV"] * 5,
             "pos": [1, 2, 3, 4, 5],
@@ -78,25 +78,22 @@ class TestEsmAsync(unittest.IsolatedAsyncioTestCase):
             "col_new_aa": "new_aa"
         })
 
-        self.assertEqual(resp.status_code, 202)
-        data = resp.json()
-        self.assertIn("task_id", data)
-        self.assertEqual(data["status"], "pending")
-        self.assertEqual(data["total_rows"], 5)
+        self.assertEqual(resp.status_code, 403)
+        self.assertIn("requires login", resp.json()["detail"])
         remover_sessao(sess.session_id)
 
     @patch("app.api.routes.analysis._TORCH_AVAILABLE", True)
-    async def test_run_esm1v_anonimo_acima_10_linhas_bloqueio_403(self):
-        """Anonimo com 12 linhas deve ser bloqueado com 403 Forbidden"""
+    async def test_run_esm1v_autenticado_acima_limite_linhas_413(self):
+        """Authenticated user above ESM_MAX_ROWS_USER receives 413"""
         df = pd.DataFrame({
-            "seq": ["MEEPQSDPSV"] * 12,
-            "pos": [1] * 12,
-            "old_aa": ["M"] * 12,
-            "new_aa": ["A"] * 12
+            "seq": ["MEEPQSDPSV"] * 201,
+            "pos": [1] * 201,
+            "old_aa": ["M"] * 201,
+            "new_aa": ["A"] * 201
         })
-        sess = criar_sessao(sheets={"sheet1": df})
+        sess = criar_sessao(user_id=str(self.user_a.id), sheets={"sheet1": df})
 
-        resp = self.client.post("/api/v1/analysis/run-esm1v", json={
+        resp = self.client.post("/api/v1/analysis/run-esm1v", headers=self.headers_a, json={
             "session_id": sess.session_id,
             "sheet_name": "sheet1",
             "col_sequence": "seq",
@@ -105,9 +102,76 @@ class TestEsmAsync(unittest.IsolatedAsyncioTestCase):
             "col_new_aa": "new_aa"
         })
 
-        self.assertEqual(resp.status_code, 403)
-        self.assertIn("requer login", resp.json()["detail"])
+        self.assertEqual(resp.status_code, 413)
+        self.assertIn("limited to 200 mutations", resp.json()["detail"])
         remover_sessao(sess.session_id)
+
+    @patch("app.api.routes.analysis._TORCH_AVAILABLE", True)
+    async def test_run_esm1v_limites_fila_usuario_e_global(self):
+        """Enforces 1 active ESM per user and 3 globally"""
+        df = pd.DataFrame({"seq": ["MEEPQSDPSV"], "pos": [1], "old_aa": ["M"], "new_aa": ["A"]})
+        sess_a = criar_sessao(user_id=str(self.user_a.id), sheets={"sheet1": df})
+        sess_b = criar_sessao(user_id=str(self.user_b.id), sheets={"sheet1": df})
+        payload_a = {
+            "session_id": sess_a.session_id, "sheet_name": "sheet1",
+            "col_sequence": "seq", "col_position": "pos", "col_old_aa": "old_aa", "col_new_aa": "new_aa"
+        }
+
+        first = self.client.post("/api/v1/analysis/run-esm1v", headers=self.headers_a, json=payload_a)
+        self.assertEqual(first.status_code, 202)
+
+        # Second ESM for same user is rejected with 429
+        second = self.client.post("/api/v1/analysis/run-esm1v", headers=self.headers_a, json=payload_a)
+        self.assertEqual(second.status_code, 429)
+        self.assertIn("already have an ESM-1v task", second.json()["detail"])
+
+        # Fill remaining global ESM queue slots to 3
+        async with TestSessionLocal() as db:
+            db.add_all([
+                AsyncTask(id="esm-q-2", task_type="esm", session_id="s-2", user_id="u-2", status="running", payload="{}"),
+                AsyncTask(id="esm-q-3", task_type="esm", session_id="s-3", user_id="u-3", status="pending", payload="{}"),
+            ])
+            await db.commit()
+
+        payload_b = {
+            "session_id": sess_b.session_id, "sheet_name": "sheet1",
+            "col_sequence": "seq", "col_position": "pos", "col_old_aa": "old_aa", "col_new_aa": "new_aa"
+        }
+        third_user = self.client.post("/api/v1/analysis/run-esm1v", headers=self.headers_b, json=payload_b)
+        self.assertEqual(third_user.status_code, 503)
+        self.assertIn("queue is full", third_user.json()["detail"])
+
+        remover_sessao(sess_a.session_id)
+        remover_sessao(sess_b.session_id)
+
+    def test_worker_claim_next_skips_esm_when_one_is_active(self):
+        """Worker skips pending ESM tasks while another ESM is active, but still claims other task types"""
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker as sync_sessionmaker
+        from app.worker.run_worker import claim_next
+
+        eng = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(eng)
+        SyncLocal = sync_sessionmaker(bind=eng)
+        with SyncLocal() as db:
+            db.add_all([
+                AsyncTask(id="esm-1", task_type="esm", session_id="s1", status="pending", payload="{}"),
+                AsyncTask(id="map-1", task_type="id_mapping", session_id="s1", status="pending", payload="{}"),
+            ])
+            db.commit()
+
+            # Skipping esm claims id_mapping and leaves esm pending
+            claimed = claim_next(db, "task", skip_task_types=("esm",))
+            self.assertIsNotNone(claimed)
+            self.assertEqual(claimed[0], "map-1")
+            self.assertEqual(claimed[2], "id_mapping")
+            self.assertIsNone(claim_next(db, "task", skip_task_types=("esm",)))
+
+            # Without skip, pending esm is claimed normally
+            claimed_esm = claim_next(db, "task")
+            self.assertIsNotNone(claimed_esm)
+            self.assertEqual(claimed_esm[0], "esm-1")
+            self.assertEqual(claimed_esm[2], "esm")
 
     @patch("app.api.routes.analysis._TORCH_AVAILABLE", True)
     async def test_run_esm1v_autenticado_acima_10_linhas_sucesso(self):
@@ -307,7 +371,7 @@ class TestEsmAsync(unittest.IsolatedAsyncioTestCase):
             col_new_aa="new_aa",
             user_id=None
         )
-        mock_atualizar.assert_called_with("task-unauth-test", status="error", error="Sessao expirada ou nao encontrada", finished_at=mock_atualizar.call_args[1]["finished_at"])
+        mock_atualizar.assert_called_with("task-unauth-test", status="error", error="Session expired or not found", finished_at=mock_atualizar.call_args[1]["finished_at"])
 
         # 2. Com user_id correto -> sucesso
         run_esm_analysis(
@@ -406,7 +470,7 @@ class TestEsmAsync(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload["user_email"], "usera@peptidelab.com")
             self.assertNotEqual(payload["user_email"], "attacker@evil.com")
 
-        # 2. Usuário anônimo enviando notify_email: deve ser forçado a False e email None
+        # 2. Guest user sending notify_email is rejected with 403
         sess_anon = criar_sessao(sheets={"sheet1": df})
         resp_anon = self.client.post("/api/v1/analysis/run-esm1v", json={
             "session_id": sess_anon.session_id,
@@ -418,13 +482,7 @@ class TestEsmAsync(unittest.IsolatedAsyncioTestCase):
             "notify_email": True,
             "user_email": "victim@somewhere.com"
         })
-        self.assertEqual(resp_anon.status_code, 202)
-        anon_task_id = resp_anon.json()["task_id"]
-        async with TestSessionLocal() as db:
-            anon_task = await db.get(AsyncTask, anon_task_id)
-            anon_payload = json.loads(anon_task.payload)
-            self.assertFalse(anon_payload["notify_email"])
-            self.assertIsNone(anon_payload["user_email"])
+        self.assertEqual(resp_anon.status_code, 403)
 
         remover_sessao(sess.session_id)
         remover_sessao(sess_anon.session_id)
@@ -524,7 +582,7 @@ class TestEsmAsync(unittest.IsolatedAsyncioTestCase):
         )
 
         mock_metricas.assert_called_with(
-            "task-fail-notify", status="error", error="Sheet 'sheet_inexistente' nao encontrada"
+            "task-fail-notify", status="error", error="Sheet 'sheet_inexistente' not found"
         )
         mock_despachar.assert_called_once_with(
             task_id="task-fail-notify",

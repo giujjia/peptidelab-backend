@@ -1,3 +1,4 @@
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
@@ -29,7 +30,11 @@ class Settings(BaseSettings):
     ANALYSIS_MAX_CELLS: int = 10_000_000
     TASKS_MAX_ACTIVE_USER: int = 3
     TASKS_MAX_ACTIVE_GUEST_SESSION: int = 1
+    TASKS_MAX_ACTIVE_GUEST_GLOBAL: int = 20
     TASKS_MAX_ACTIVE_GLOBAL: int = 200
+    ESM_MAX_ROWS_USER: int = 200
+    ESM_MAX_ACTIVE_USER: int = 1
+    ESM_MAX_ACTIVE_GLOBAL: int = 3
 
     # Cota do Processor: Jobs ativos reservam saida estimada como multiplo da entrada
     JOBS_MAX_ACTIVE_USER: int = 3
@@ -45,6 +50,12 @@ class Settings(BaseSettings):
     RESEND_MONTHLY_LIMIT: int = 3000
     RESEND_ALERT_THRESHOLD_PERCENT: int = 80
     RESEND_HARD_BLOCK_THRESHOLD_PERCENT: int = 95
+
+    @model_validator(mode="after")
+    def _validate_production_secrets(self):
+        if self.ENVIRONMENT.lower() == "production" and len(self.JWT_SECRET) < 32:
+            raise ValueError("JWT_SECRET must be at least 32 characters in production")
+        return self
 
 
 settings = Settings()

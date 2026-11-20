@@ -1,11 +1,10 @@
-from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
 from app.api.routes import health, jobs, analysis, auth, processor
 from app.core.database import engine, Base
 # Todos os modelos registrados antes do create_all
 from app import models as _models  # noqa: F401
-from app.auth.security import get_current_user_id
 from sqlalchemy import text
 import asyncio
 import contextlib
@@ -82,8 +81,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.FRONTEND_URL],
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 # Include routers
@@ -92,8 +91,4 @@ app.include_router(auth.router, prefix=settings.API_V1_STR + "/auth", tags=["aut
 app.include_router(jobs.router, prefix=settings.API_V1_STR + "/jobs", tags=["jobs"])
 app.include_router(processor.router, prefix=settings.API_V1_STR + "/processor", tags=["processor"])
 app.include_router(analysis.router, prefix=settings.API_V1_STR + "/analysis", tags=["analysis"])
-
-@app.get(settings.API_V1_STR + "/protected", tags=["test"])
-async def protected_route(user_id: str = Depends(get_current_user_id)):
-    return {"message": "You are authenticated with PeptideLab!", "user_id": user_id}
 

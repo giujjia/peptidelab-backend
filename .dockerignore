@@ -12,6 +12,9 @@ app/data/
 **/*.db
 **/*.log
 **/.pytest_cache/
+# Testes e dependencias de desenvolvimento nao vao para a imagem
+tests/
+requirements-dev.txt
 .vscode/
 .directory
 /test_*.fasta

@@ -55,6 +55,16 @@ class TestEsmPosition(unittest.TestCase):
         res = self._rodar([2])
         self.assertIn("WT divergente", res["Esm1vNote"].iloc[0])
 
+    def test_rerun_without_rejection_drops_old_note(self):
+        # Nota de uma execucao anterior nao pode acompanhar o escore novo (Q11)
+        df = pd.DataFrame({"seq": ["MEEPQ"], "pos": [2], "old": ["E"], "new": ["A"],
+                           "Esm1vNote": ["WT divergente antigo"]})
+        sess = analysis_session.criar_sessao({"s": df})
+        esm_service.run_esm_analysis("t", sess.session_id, "s", "seq", "pos", "old", "new")
+        res = analysis_session.obter_sessao(sess.session_id).sheets["s"]
+        self.assertEqual(res["Esm1vScore"].tolist(), [0.5])
+        self.assertNotIn("Esm1vNote", res.columns)
+
 
 if __name__ == "__main__":
     unittest.main()

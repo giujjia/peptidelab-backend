@@ -3,6 +3,12 @@ from unittest.mock import MagicMock, patch
 import sys
 import os
 
+import pytest
+
+# ESM-1v e opcional (requirements-esm.txt); sem torch e fair-esm o modulo e pulado
+pytest.importorskip("torch")
+pytest.importorskip("esm")
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.processors.esm_predictor import ESM1vPredictor
@@ -43,11 +49,11 @@ class TestESM1vPredictor(unittest.TestCase):
     def test_validacao_aminoacidos_invalidos(self):
         with self.assertRaises(ValueError) as ctx:
             self.predictor.predict("ACDEF", 1, "Z", "A")
-        self.assertIn("Aminoacido original invalido", str(ctx.exception))
+        self.assertIn("Invalid reference amino acid", str(ctx.exception))
 
         with self.assertRaises(ValueError) as ctx:
             self.predictor.predict("ACDEF", 1, "A", "Z")
-        self.assertIn("Aminoacido mutante invalido", str(ctx.exception))
+        self.assertIn("Invalid mutant amino acid", str(ctx.exception))
 
     def test_validacao_posicao_fora_dos_limites(self):
         with self.assertRaises(ValueError) as ctx:
@@ -61,7 +67,7 @@ class TestESM1vPredictor(unittest.TestCase):
     def test_validacao_aminoacido_original_incompativel(self):
         with self.assertRaises(ValueError) as ctx:
             self.predictor.predict("ACDEF", 1, "C", "D")
-        self.assertIn("nao corresponde ao aminoacido", str(ctx.exception))
+        self.assertIn("does not match the amino acid", str(ctx.exception))
 
     def test_calculo_predicao_retorna_float(self):
         score = self.predictor.predict(SEQ_TP53, 175, "R", "H")

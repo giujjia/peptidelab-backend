@@ -89,10 +89,13 @@ CLASSES = {
 }
 
 
-def claim_next(db, classe: str):
+def claim_next(db, classe: str, skip_task_types=()):
     """Reivindica o pendente mais antigo da classe; devolve (id, tentativa, tipo) ou None"""
     model, pendente, ativo = CLASSES[classe]
-    query = db.query(model).filter(model.status == pendente).order_by(model.created_at.asc())
+    query = db.query(model).filter(model.status == pendente)
+    if classe == "task" and skip_task_types:
+        query = query.filter(model.task_type.notin_(skip_task_types))
+    query = query.order_by(model.created_at.asc())
     if db.bind.dialect.name != "sqlite":
         query = query.with_for_update(skip_locked=True)
     item = query.limit(1).first()
@@ -246,12 +249,15 @@ def run_worker():
             time.sleep(1.0)
             continue
             
+        # Limit ESM-1v execution to one active task at a time
+        skip_task_types = ("esm",) if any(t == "esm" for t, _, _ in active_tasks.values()) else ()
+
         # Alterna a preferencia entre Jobs e AsyncTasks para nenhuma fila esperar indefinidamente
         task_locked = False
         try:
             with SyncSessionLocal() as db:
                 for classe in claim_order(preferida):
-                    reivindicado = claim_next(db, classe)
+                    reivindicado = claim_next(db, classe, skip_task_types=skip_task_types)
                     if reivindicado:
                         break
         except Exception as db_err:

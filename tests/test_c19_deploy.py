@@ -25,7 +25,9 @@ def test_api_e_worker_nao_importam_o_torch_ao_iniciar():
 def test_servidor_sem_esm_informa_a_interface_e_recusa_o_envio():
     cliente = TestClient(app)
     with mock.patch.object(analysis, "_TORCH_AVAILABLE", False):
-        assert cliente.get("/api/v1/analysis/capabilities").json() == {"esm": False}
+        caps = cliente.get("/api/v1/analysis/capabilities").json()
+        assert caps["esm"] is False
+        assert caps["esm_max_rows"] == 200
         resp = cliente.post("/api/v1/analysis/run-esm1v", json={
             "session_id": "s", "sheet_name": "a", "col_sequence": "x", "col_position": "p",
             "col_old_aa": "o", "col_new_aa": "n"})
@@ -35,4 +37,6 @@ def test_servidor_sem_esm_informa_a_interface_e_recusa_o_envio():
 
 def test_servidor_com_esm_informa_a_interface():
     with mock.patch.object(analysis, "_TORCH_AVAILABLE", True):
-        assert TestClient(app).get("/api/v1/analysis/capabilities").json() == {"esm": True}
+        caps = TestClient(app).get("/api/v1/analysis/capabilities").json()
+        assert caps["esm"] is True
+        assert caps["esm_max_rows"] == 200

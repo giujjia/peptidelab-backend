@@ -10,7 +10,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY requirements.txt requirements.lock requirements-esm.lock ./
 RUN pip install --no-cache-dir -r requirements.lock
 
-# ESM-1v fica fora por padrao: o torch e o modelo pedem mais de 10 GB de memoria no worker
 ARG WITH_ESM=false
 RUN if [ "$WITH_ESM" = "true" ]; then pip install --no-cache-dir -r requirements-esm.lock; fi
 
@@ -19,6 +18,8 @@ RUN useradd --create-home --uid 1000 app \
     && mkdir -p /app/storage /app/.cache/torch \
     && chown -R app:app /app
 
-COPY --chown=app:app . .
+COPY --chown=app:app app ./app
+COPY --chown=app:app alembic ./alembic
+COPY --chown=app:app alembic.ini ./alembic.ini
 
 USER app

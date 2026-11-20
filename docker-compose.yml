@@ -45,7 +45,7 @@ services:
     volumes:
       - ./:/app
       - ./storage:/app/storage
-      - esm_cache:/root/.cache/torch
+      - esm_cache:/app/.cache/torch
     command: python app/worker/run_worker.py
     env_file:
       - .env

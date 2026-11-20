@@ -62,18 +62,6 @@ async def criar_task(
     await db.commit()
     return task_id
 
-async def obter_status(db: AsyncSession, task_id: str) -> Optional[dict]:
-    """Recupera o status de uma task diretamente do banco de dados"""
-    task = await db.get(AsyncTask, task_id)
-    if not task:
-        return None
-    return {
-        "status": task.status,
-        "processed": task.progress,
-        "total": task.total,
-        "error": task.error
-    }
-
 def _obter_status_db(task_id: str) -> Optional[str]:
     """Consulta o status mais atual da task no banco de dados de forma síncrona"""
     with SyncSessionLocal() as db:
@@ -244,7 +232,7 @@ def despachar_notificacao_task(
             "sent_at": datetime.now(timezone.utc).isoformat() if sucesso else None,
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "attempts": anteriores + tentativas,
-            "error": None if sucesso else "Falha no provedor de e-mail",
+            "error": None if sucesso else "Email provider failure",
         })
     except Exception as db_err:
         logger.warning(f"Aviso ao salvar metadado de notificacao da task {task_id}: {db_err}")
@@ -304,9 +292,9 @@ def _posicao_inteira(valor) -> int:
     try:
         numero = float(str(valor).strip())
     except (TypeError, ValueError):
-        raise ValueError(f"Posicao invalida: {valor!r}")
+        raise ValueError(f"Invalid position: {valor!r}")
     if not numero.is_integer():
-        raise ValueError(f"Posicao fracionaria: {valor!r}")
+        raise ValueError(f"Fractional position: {valor!r}")
     return int(numero)
 
 
@@ -326,7 +314,7 @@ def run_esm_analysis(
     """Itera as linhas da sheet e calcula o ESM-1v score para cada mutacao"""
     session = obter_sessao(session_id, user_id=user_id)
     if not session:
-        err_msg = "Sessao expirada ou nao encontrada"
+        err_msg = "Session expired or not found"
         gravado = _registrar_metricas_finais(task_id, status="error", error=err_msg)
         if gravado and notify_email and user_email:
             despachar_notificacao_task(
@@ -337,7 +325,7 @@ def run_esm_analysis(
 
     df = session.sheets.get(sheet_name)
     if df is None:
-        err_msg = f"Sheet '{sheet_name}' nao encontrada"
+        err_msg = f"Sheet '{sheet_name}' not found"
         gravado = _registrar_metricas_finais(task_id, status="error", error=err_msg)
         if gravado and notify_email and user_email:
             despachar_notificacao_task(
@@ -354,7 +342,7 @@ def run_esm_analysis(
         predictor = get_predictor()
     except Exception as e:
         logger.error(f"Erro ao carregar modelo ESM-1v: {e}", exc_info=True)
-        err_msg = f"Erro ao carregar modelo ESM-1v: {e}"
+        err_msg = "Failed to load ESM-1v model"
         gravado = _registrar_metricas_finais(task_id, status="error", error=err_msg)
         if gravado and notify_email and user_email:
             despachar_notificacao_task(
@@ -382,7 +370,8 @@ def run_esm_analysis(
                 return
 
         try:
-            seq = str(row[col_sequence]).strip()
+            # Residuos em minusculas virariam token desconhecido no modelo
+            seq = str(row[col_sequence]).strip().upper()
             pos = _posicao_inteira(row[col_position])
             old_aa = str(row[col_old_aa]).strip().upper()
             new_aa = str(row[col_new_aa]).strip().upper()

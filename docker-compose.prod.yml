@@ -1,6 +1,3 @@
-# Backend do PeptideLab para o Dokploy (tipo Compose); o frontend sobe a parte, como Application
-# Limites de memoria impedem que um servico derrube o servidor compartilhado
-
 x-logging: &logging
   driver: json-file
   options:
@@ -12,18 +9,21 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        WITH_ESM: "${WITH_ESM:-true}"
     restart: always
     ports:
       # Porta que o Nginx externo usa para /api
-      - "${API_PORT:-8001}:8000"
+      - "127.0.0.1:${API_PORT:-8001}:8000"
     volumes:
       - storage:/app/storage
     command: sh -c "uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${API_WORKERS:-2}"
     env_file:
       - .env
     environment:
-      # Producao nao depende do valor deixado no .env
       ENVIRONMENT: production
+      ENABLE_DOCS: "${ENABLE_DOCS:-false}"
+      REQUIRE_EMAIL_VERIFICATION: "${REQUIRE_EMAIL_VERIFICATION:-true}"
     mem_limit: 3g
     logging: *logging
     healthcheck:
@@ -60,15 +60,25 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        WITH_ESM: "${WITH_ESM:-true}"
     restart: always
     volumes:
       - storage:/app/storage
+      - esm_cache:/app/.cache/torch
     command: python app/worker/run_worker.py
     env_file:
       - .env
     environment:
       ENVIRONMENT: production
-    mem_limit: 2g
+      ENABLE_DOCS: "${ENABLE_DOCS:-false}"
+      REQUIRE_EMAIL_VERIFICATION: "${REQUIRE_EMAIL_VERIFICATION:-true}"
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "4"
+      TORCH_NUM_THREADS: "4"
+    cpus: "4.0"
+    mem_limit: 12g
     logging: *logging
     depends_on:
       db:
@@ -110,5 +120,6 @@ networks:
 volumes:
   # Referencias cientificas (data/) e arquivos dos usuarios; sobrevive a redeploys
   storage:
+  esm_cache:
   postgres_data:
   backups:

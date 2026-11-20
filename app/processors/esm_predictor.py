@@ -1,4 +1,5 @@
 import importlib.util
+import os
 import threading
 import logging
 
@@ -11,6 +12,7 @@ if not _TORCH_AVAILABLE:
 
 MAX_SEQ_LEN = 1022
 VALID_AAS = set("ACDEFGHIKLMNPQRSTVWY")
+VALID_SEQ_CHARS = VALID_AAS | set("BXZUO")
 
 _predictor_instance = None
 _predictor_lock = threading.Lock()
@@ -27,9 +29,14 @@ def get_predictor() -> "ESM1vPredictor":
 class ESM1vPredictor:
     def __init__(self):
         if not _TORCH_AVAILABLE:
-            raise RuntimeError("torch e fair-esm sao necessarios para o ESM-1v")
+            raise RuntimeError("torch and fair-esm are required for ESM-1v")
         import torch
         import esm as esm_lib
+
+        # Limit CPU thread usage when configured in container environment
+        torch_threads = os.getenv("TORCH_NUM_THREADS")
+        if torch_threads and torch_threads.isdigit() and int(torch_threads) > 0:
+            torch.set_num_threads(int(torch_threads))
 
         # TODO PROD: forcar 'cuda' se GPU disponivel no servidor
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -56,16 +63,18 @@ class ESM1vPredictor:
         Returns:
             score float — negativo = deletério, positivo = neutro/ganho
         """
+        if not sequence or any(ch not in VALID_SEQ_CHARS for ch in sequence.upper()):
+            raise ValueError("Sequence contains invalid amino acid characters")
         if old_aa not in VALID_AAS:
-            raise ValueError(f"Aminoacido original invalido: '{old_aa}'")
+            raise ValueError(f"Invalid reference amino acid: '{old_aa}'")
         if new_aa not in VALID_AAS:
-            raise ValueError(f"Aminoacido mutante invalido: '{new_aa}'")
+            raise ValueError(f"Invalid mutant amino acid: '{new_aa}'")
         if position < 1 or position > len(sequence):
-            raise ValueError(f"Posicao {position} fora do intervalo da sequencia")
+            raise ValueError(f"Position {position} is out of sequence range")
         if sequence[position - 1].upper() != old_aa:
             raise ValueError(
-                f"old_aa '{old_aa}' nao corresponde ao aminoacido na posicao {position} "
-                f"da sequencia (encontrado: '{sequence[position - 1]}')"
+                f"old_aa '{old_aa}' does not match the amino acid at position {position} "
+                f"in the sequence (found: '{sequence[position - 1]}')"
             )
 
         # aplica janela centrada na posicao para sequencias longas (> 1022 aa)
@@ -99,6 +108,8 @@ class ESM1vPredictor:
 
         # token_idx = position porque o BOS ocupa indice 0
         token_idx = position
+        if token_idx >= tokens.shape[1] or tokens[0, token_idx].item() != self.alphabet.mask_idx:
+            raise ValueError("Sequence tokenization mismatch at target position")
         wt_score = log_probs[0, token_idx, self.alphabet.get_idx(old_aa)]
         mut_score = log_probs[0, token_idx, self.alphabet.get_idx(new_aa)]
 
