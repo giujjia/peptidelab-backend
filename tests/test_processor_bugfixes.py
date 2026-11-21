@@ -31,9 +31,9 @@ def _run_protein_processor(tmp_path, fn, fasta_text, lines):
 
 
 class TestDigestAndTranslateUtils:
-    def test_digest_tryptic_respects_proline_rule(self):
+    def test_digest_tryptic_cleaves_after_rk_even_before_proline(self):
         peps = digest_tryptic("MAAAKPAAARCCC")
-        assert peps == [("MAAAKPAAAR", 0), ("CCC", 10)]
+        assert peps == [("MAAAK", 0), ("PAAAR", 5), ("CCC", 10)]
 
     def test_translate_orf_keeps_ambiguous_codon_as_x(self):
         # ATG AAA NNN GCT TAA -> MKXA
@@ -58,6 +58,28 @@ class TestMissenseFixes:
         assert summary["aceitas"] == 3
         assert [prot for prot, _ in dbf] == ["NP_1", "NP_2"]
         assert dbf[0][1] == "MAAAGAAAAARMAAAAVAAAAR"
+
+    def test_rejects_isobaric_leu_ile_substitutions(self, tmp_path):
+        fasta = ">NP_1.1\nMAAAALAAAIR\n"
+        lines = ["NP_1.1:p.Leu6Ile", "NP_1.1:p.Ile10Leu"]
+        summary, fa_peps, rel, dbf = _run_protein_processor(tmp_path, process_missense, fasta, lines)
+        assert summary["aceitas"] == 0
+        assert fa_peps == []
+        assert len(rel) == 0
+        assert dbf == []
+        assert all("isobaric Leu/Ile" in motivo for _, motivo in summary["rejeitadas"])
+
+    def test_separates_multiple_non_tryptic_cterm_or_nonsense_peptides_in_dbf(self, tmp_path):
+        # Duas mutacoes nonsense (sem R/K final) + uma missense normal (com R final) na mesma proteina
+        fasta = ">NP_1.1\nMAAAAAAAAAAAR\n"
+        lines = ["NP_1.1:p.Ala10Ter", "NP_1.1:p.Ala11Ter", "NP_1.1:p.Ala5Gly"]
+        summary, _, _, dbf = _run_protein_processor(tmp_path, process_missense, fasta, lines)
+        assert summary["aceitas"] == 3
+        # Bloco principal termina no primeiro nonsense; segundo nonsense ganha entrada separada
+        assert dbf == [
+            ("NP_1", "MAAAGAAAAAAARMAAAAAAAA"),
+            ("NP_1", "MAAAAAAAAA"),
+        ]
 
 
 class TestIndelFixes:
@@ -101,12 +123,12 @@ class TestIndelFixes:
         assert summary["aceitas"] == 1
         assert fa_peps == ["MAAAAAAAA"]
 
-    def test_proline_rule_and_unsorted_dbf_grouping(self, tmp_path):
-        fasta = ">NP_1.1\nMAAAKPAAAAR\n>NP_2.1\nMCCCCCCCCCK\n"
+    def test_trypsin_p_and_unsorted_dbf_grouping(self, tmp_path):
+        fasta = ">NP_1.1\nMAAAKPAAAAAAAR\n>NP_2.1\nMCCCCCCCCCK\n"
         lines = ["NP_1.1:p.Ala8del", "NP_2.1:p.Cys5del", "NP_1.1:p.Ala9del"]
         summary, fa_peps, _, dbf = _run_protein_processor(tmp_path, process_indel, fasta, lines)
         assert summary["aceitas"] == 3
-        assert fa_peps[0] == "MAAAKPAAAR"
+        assert fa_peps[0] == "PAAAAAAR"
         assert [prot for prot, _ in dbf] == ["NP_1", "NP_2"]
 
 

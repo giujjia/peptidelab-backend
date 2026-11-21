@@ -69,6 +69,22 @@ def linha_ignoravel(lin: str) -> bool:
 def write_fasta(f, header: str, sequence: str) -> None:
     f.write(f">{_campo(header)}\n{sequence.upper()}\n")
 
+
+def write_dbf_groups(f, dbf_groups: Dict[str, list]) -> None:
+    """Escreve _dbf.fasta por proteina separando peptideos adicionais sem R/K terminal"""
+    for prot_id, peps in dbf_groups.items():
+        if not peps:
+            continue
+        tryptic_end = [p for p in peps if p[-1].upper() in ("R", "K")]
+        non_tryptic_end = [p for p in peps if p[-1].upper() not in ("R", "K")]
+        if not non_tryptic_end:
+            write_fasta(f, prot_id, "".join(tryptic_end))
+        else:
+            # Primeiro peptideo sem R/K fecha o bloco principal; demais ganham entrada propria
+            write_fasta(f, prot_id, "".join(tryptic_end) + non_tryptic_end[0])
+            for extra in non_tryptic_end[1:]:
+                write_fasta(f, prot_id, extra)
+
 def accession_version(accession: str) -> Optional[int]:
     """Numero da versao do accession ('NM_1.2' -> 2) ou None se nao informado"""
     m = re.search(r"\.(\d+)$", accession.strip())
@@ -175,15 +191,13 @@ def load_nm_cds_versioned(path: str, target_bases: Optional[set] = None) -> Dict
 
 
 def digest_tryptic(sequence: str, case_sensitive: bool = False) -> list:
-    """In silico tryptic digestion with proline rule returning (peptide, start_0based) tuples"""
+    """In silico Trypsin/P digestion returning (peptide, start_0based) tuples"""
     peptides = []
     start = 0
     length = len(sequence)
     cleavage = ("R", "K") if case_sensitive else ("R", "K", "r", "k")
     for i in range(length):
         if sequence[i] in cleavage:
-            if i + 1 < length and sequence[i + 1].upper() == "P":
-                continue
             peptides.append((sequence[start:i + 1], start))
             start = i + 1
     if start < length:

@@ -3,7 +3,7 @@ import logging
 from app.processors.utils import (
     MOTIVO_FORMATO, REASON_NO_PEPTIDE, linha_ignoravel, hgvs_residues,
     codigo_aminoacido, digest_tryptic, load_proteins_fasta, parse_hgvs_input_line,
-    write_fasta, write_relation_header, write_relation_row
+    write_dbf_groups, write_fasta, write_relation_header, write_relation_row
 )
 
 logger = logging.getLogger(__name__)
@@ -101,6 +101,9 @@ def process_missense(input_file: str, ref_fasta: str, output_fasta: str, output_
             if alt_code == ref_codigo:
                 resumo["rejeitadas"].append((lin.strip(), "synonymous variant does not change the peptide"))
                 continue
+            if {ref_codigo, alt_code} == {"I", "L"}:
+                resumo["rejeitadas"].append((lin.strip(), "isobaric Leu/Ile substitution is indistinguishable by mass spectrometry"))
+                continue
             reason = REASON_NO_PEPTIDE
 
             aminoacidos_mut = aminoacidos[:pos - 1] + alt_code + aminoacidos[pos:]
@@ -147,8 +150,7 @@ def process_missense(input_file: str, ref_fasta: str, output_fasta: str, output_
             else:
                 resumo["aceitas"] += 1
 
-        for prot_id, peps in dbf_groups.items():
-            write_fasta(DBFINAL, prot_id, "".join(peps))
+        write_dbf_groups(DBFINAL, dbf_groups)
 
     if resumo["rejeitadas"]:
         logger.warning(

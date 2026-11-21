@@ -3,7 +3,7 @@ import logging
 from app.processors.utils import (
     MOTIVO_FORMATO, REASON_NO_PEPTIDE, linha_ignoravel, hgvs_residues,
     codigo_aminoacido, digest_tryptic, load_proteins_fasta, parse_hgvs_input_line,
-    write_fasta, write_relation_header, write_relation_row
+    write_dbf_groups, write_fasta, write_relation_header, write_relation_row
 )
 
 logger = logging.getLogger(__name__)
@@ -285,8 +285,7 @@ def process_indel(
             else:
                 resumo["rejeitadas"].append((lin.strip(), REASON_NO_PEPTIDE))
 
-        for prot_id, peps in dbf_groups.items():
-            write_fasta(DBFINAL, prot_id, "".join(peps))
+        write_dbf_groups(DBFINAL, dbf_groups)
 
     if resumo["rejeitadas"]:
         logger.warning(
