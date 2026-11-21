@@ -188,6 +188,11 @@ async def criar_crossval_task(
     higher_is_better: bool,
     classification_threshold: float = 0.95,
     user_id: Optional[str] = None,
+    classification_col: Optional[str] = None,
+    ppm_col: Optional[str] = None,
+    peaks_col: Optional[str] = None,
+    peptide_col: Optional[str] = None,
+    protein_col: Optional[str] = None,
 ) -> str:
     """Registra uma task de cross-validation no banco com suporte ao limiar tau"""
     task_id = str(uuid.uuid4())
@@ -199,7 +204,12 @@ async def criar_crossval_task(
         "score_col_b": score_col_b,
         "margin_percentage": margin_percentage,
         "higher_is_better": higher_is_better,
-        "classification_threshold": classification_threshold
+        "classification_threshold": classification_threshold,
+        "classification_col": classification_col,
+        "ppm_col": ppm_col,
+        "peaks_col": peaks_col,
+        "peptide_col": peptide_col,
+        "protein_col": protein_col,
     }
     task = AsyncTask(
         id=task_id,
@@ -226,6 +236,11 @@ def run_cross_validate(
     higher_is_better: bool,
     classification_threshold: float = 0.95,
     user_id: Optional[str] = None,
+    classification_col: Optional[str] = None,
+    ppm_col: Optional[str] = None,
+    peaks_col: Optional[str] = None,
+    peptide_col: Optional[str] = None,
+    protein_col: Optional[str] = None,
 ):
     """Realiza a validacao cruzada entre duas planilhas com left join na b"""
     session = obter_sessao(session_id, user_id=user_id)
@@ -315,7 +330,23 @@ def run_cross_validate(
             mask = df_resultado[actual_score_b] < score_ref * (1 - (margin_percentage / 100))
 
         if classification_threshold is not None:
-            if higher_is_better:
+            # Usa coluna explicita quando informada, auto-detecta ClassificationScore se None ou cai para o score alvo
+            clf_col = None
+            if classification_col:
+                cand = classification_col if classification_col not in df_a.columns else classification_col + "_R2"
+                if cand in df_resultado.columns:
+                    clf_col = cand
+            elif classification_col is None:
+                cols_b_tmp = {c.lower(): c for c in df_b.columns}
+                clf_col_raw = cols_b_tmp.get("classificationscore") or cols_b_tmp.get("classification_score")
+                if clf_col_raw:
+                    cand = clf_col_raw if clf_col_raw not in df_a.columns else clf_col_raw + "_R2"
+                    if cand in df_resultado.columns:
+                        clf_col = cand
+            if clf_col:
+                clf_vals = pd.to_numeric(df_resultado[clf_col], errors="coerce")
+                mask = mask & (clf_vals > classification_threshold)
+            elif higher_is_better:
                 mask = mask & (df_resultado[actual_score_b] > classification_threshold)
             else:
                 mask = mask & (df_resultado[actual_score_b] < classification_threshold)
@@ -327,9 +358,15 @@ def run_cross_validate(
         def find_col(cols_lower, aliases):
             return next((cols_lower[k] for k in aliases if k in cols_lower), None)
 
-        def paired_cols(aliases):
-            col_b = find_col(cols_b_lower, aliases)
-            col_a = find_col(cols_a_lower, aliases)
+        def paired_cols(aliases, explicit_col=None):
+            if explicit_col == "":
+                return None, None
+            if explicit_col:
+                col_b = explicit_col if explicit_col in df_b.columns else None
+                col_a = explicit_col if explicit_col in df_a.columns else None
+            else:
+                col_b = find_col(cols_b_lower, aliases)
+                col_a = find_col(cols_a_lower, aliases)
             if not col_b or not col_a:
                 return None, None
             res_b = col_b if col_b not in df_a.columns else col_b + "_R2"
@@ -338,27 +375,27 @@ def run_cross_validate(
                 return res_b, res_a
             return None, None
 
-        # 0. Exclusao de re-identificacoes (PeptideSequence_MUT != PeptideSequence_WT)
-        col_b_s, col_a_s = paired_cols(["peptidesequence", "sequence", "peptide", "seq"])
+        # Exclusao de re-identificacoes
+        col_b_s, col_a_s = paired_cols(["peptidesequence", "sequence", "peptide", "seq"], peptide_col)
         if col_b_s and col_a_s:
             mask = mask & (df_resultado[col_b_s].astype(str).str.strip().str.upper() != df_resultado[col_a_s].astype(str).str.strip().str.upper())
 
-        # 1. Checagem de Peaks Matched (MUT >= WT)
-        col_b_p, col_a_p = paired_cols(["peaks_matched", "peaks", "peaksmatched", "matched_peaks"])
+        # Checagem de Peaks Matched
+        col_b_p, col_a_p = paired_cols(["peaks_matched", "peaks", "peaksmatched", "matched_peaks"], peaks_col)
         if col_b_p and col_a_p:
             p_b = pd.to_numeric(df_resultado[col_b_p], errors='coerce').fillna(0)
             p_a = pd.to_numeric(df_resultado[col_a_p], errors='coerce').fillna(0)
             mask = mask & (p_b >= p_a)
 
-        # 2. Checagem de Erro de Massa PPM (|PPM_MUT| <= |PPM_WT|)
-        col_b_ppm, col_a_ppm = paired_cols(["ppm", "ppm_error", "mass_error_ppm", "error_ppm"])
+        # Checagem de erro de massa PPM
+        col_b_ppm, col_a_ppm = paired_cols(["ppm", "ppm_orbitrap", "ppm_error", "mass_error_ppm", "error_ppm"], ppm_col)
         if col_b_ppm and col_a_ppm:
             ppm_b = pd.to_numeric(df_resultado[col_b_ppm], errors='coerce').abs().fillna(float('inf'))
             ppm_a = pd.to_numeric(df_resultado[col_a_ppm], errors='coerce').abs().fillna(float('inf'))
             mask = mask & (ppm_b <= ppm_a)
 
-        # 3. Normalizacao de loci e intersecção nao vazia (Loci_MUT & Loci_WT != empty)
-        col_b_l, col_a_l = paired_cols(["theproteinlocci", "protein_id", "locus", "proteins"])
+        # Normalizacao de loci e intersecao nao vazia
+        col_b_l, col_a_l = paired_cols(["theproteinlocci", "protein_id", "locus", "proteins"], protein_col)
         if col_b_l and col_a_l:
             def parse_clean_set(val):
                 if pd.isna(val):

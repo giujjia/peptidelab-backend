@@ -7,6 +7,7 @@ from app.core.config import settings
 from app.core.references import get_storage_dir
 
 MAX_FILE_SIZE = 10 * 1024 * 1024
+MAX_ANALYSIS_FILE_SIZE = 25 * 1024 * 1024
 ALLOWED_EXTENSIONS = {".txt", ".tsv", ".csv", ".xlsx"}
 ALLOWED_MIME_TYPES = {
     "text/plain",
@@ -37,7 +38,7 @@ def ensure_disk_space(path: str = None) -> None:
         )
 
 
-async def save_upload_file(upload_file: UploadFile, category: str = "jobs", allowed_extensions=None) -> str:
+async def save_upload_file(upload_file: UploadFile, category: str = "jobs", allowed_extensions=None, max_size: int = None) -> str:
     base_uploads = os.path.join(get_storage_dir(), "uploads")
     ensure_disk_space(base_uploads)
     category_path = os.path.join(base_uploads, category)
@@ -57,13 +58,15 @@ async def save_upload_file(upload_file: UploadFile, category: str = "jobs", allo
     unique_filename = f"{uuid.uuid4()}{ext}"
     file_path = os.path.join(category_path, unique_filename)
 
+    limit = max_size if max_size is not None else MAX_FILE_SIZE
+    limit_label = "10MB" if limit == MAX_FILE_SIZE else f"{limit // (1024 * 1024)}MB"
     total_size = 0
     try:
         async with aiofiles.open(file_path, "wb") as out_file:
             while content := await upload_file.read(1024 * 1024):
                 total_size += len(content)
-                if total_size > MAX_FILE_SIZE:
-                    raise ValueError("File exceeds the 10MB maximum limit")
+                if total_size > limit:
+                    raise ValueError(f"File exceeds the {limit_label} maximum limit")
                 await out_file.write(content)
     except BaseException:
         # Falha no meio da copia nao deixa arquivo parcial

@@ -77,9 +77,16 @@ app = FastAPI(
 )
 
 # Set up CORS
+cors_origins = [settings.FRONTEND_URL]
+if settings.ENVIRONMENT.lower() != "production":
+    if "localhost" in settings.FRONTEND_URL:
+        cors_origins.append(settings.FRONTEND_URL.replace("localhost", "127.0.0.1", 1))
+    elif "127.0.0.1" in settings.FRONTEND_URL:
+        cors_origins.append(settings.FRONTEND_URL.replace("127.0.0.1", "localhost", 1))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[settings.FRONTEND_URL],
+    allow_origins=cors_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],

@@ -56,7 +56,7 @@ async def _read_uploaded_sheets(
     existing_cells: int = 0,
     always_prefix: bool = False,
 ) -> Dict[str, pd.DataFrame]:
-    from app.services.storage import save_upload_file
+    from app.services.storage import save_upload_file, MAX_ANALYSIS_FILE_SIZE
 
     sheets: Dict[str, pd.DataFrame] = {}
     used_names = {n.lower() for n in existing_names}
@@ -84,7 +84,12 @@ async def _read_uploaded_sheets(
             base_name = base_name.replace(" ", "_")
 
         try:
-            temp_path = await save_upload_file(file, category="analysis", allowed_extensions=set(ANALYSIS_EXTENSIONS))
+            temp_path = await save_upload_file(
+                file,
+                category="analysis",
+                allowed_extensions=set(ANALYSIS_EXTENSIONS),
+                max_size=MAX_ANALYSIS_FILE_SIZE,
+            )
         except ValueError as val_err:
             raise HTTPException(status_code=400, detail=str(val_err))
 
@@ -433,20 +438,28 @@ async def listar_tasks_usuario(
         return []
 
     from app.models.async_task import AsyncTask
+    from app.services.analysis_session import sessao_disponivel
 
+    uid_str = str(user_id)
     result = await db.execute(
         select(AsyncTask)
-        .where(AsyncTask.user_id == str(user_id))
+        .where(AsyncTask.user_id == uid_str)
         .order_by(AsyncTask.created_at.desc())
         .limit(20)
     )
     tasks = result.scalars().all()
+
+    disponibilidade = {}
+    for t in tasks:
+        if t.session_id not in disponibilidade:
+            disponibilidade[t.session_id] = sessao_disponivel(t.session_id, uid_str)
 
     return [
         {
             "id": t.id,
             "task_type": t.task_type,
             "session_id": t.session_id,
+            "session_available": disponibilidade.get(t.session_id, False),
             "status": t.status,
             "progress": t.progress,
             "total": t.total,
@@ -1235,6 +1248,11 @@ class CrossValRequest(BaseModel):
     margin_percentage: float
     higher_is_better: bool = True
     classification_threshold: float = 0.95
+    classification_col: Optional[str] = None
+    ppm_col: Optional[str] = None
+    peaks_col: Optional[str] = None
+    peptide_col: Optional[str] = None
+    protein_col: Optional[str] = None
 
 @router.post("/run-crossval", dependencies=LIMITE_TAREFA)
 async def run_crossval(
@@ -1271,6 +1289,14 @@ async def run_crossval(
         raise HTTPException(status_code=400, detail=f"Column '{req.score_col_a}' not found in sheet '{req.sheet_a}'")
     if req.score_col_b not in cols_b:
         raise HTTPException(status_code=400, detail=f"Column '{req.score_col_b}' not found in sheet '{req.sheet_b}'")
+    if req.classification_col and req.classification_col not in cols_b:
+        raise HTTPException(status_code=400, detail=f"Column '{req.classification_col}' not found in sheet '{req.sheet_b}'")
+    for opt_col in (req.ppm_col, req.peaks_col, req.peptide_col, req.protein_col):
+        if opt_col:
+            if opt_col not in cols_a:
+                raise HTTPException(status_code=400, detail=f"Column '{opt_col}' not found in sheet '{req.sheet_a}'")
+            if opt_col not in cols_b:
+                raise HTTPException(status_code=400, detail=f"Column '{opt_col}' not found in sheet '{req.sheet_b}'")
 
     # Contagem e criacao protegidas juntas contra submissoes simultaneas
     async with vaga_de_tarefa(db, uid_str, req.session_id):
@@ -1285,7 +1311,12 @@ async def run_crossval(
             req.margin_percentage,
             req.higher_is_better,
             req.classification_threshold,
-            user_id=uid_str
+            user_id=uid_str,
+            classification_col=req.classification_col,
+            ppm_col=req.ppm_col,
+            peaks_col=req.peaks_col,
+            peptide_col=req.peptide_col,
+            protein_col=req.protein_col,
         )
 
     return {"task_id": task_id}

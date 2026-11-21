@@ -276,6 +276,19 @@ def sessao_existe(session_id: str) -> bool:
     return db_path is not None and os.path.exists(db_path)
 
 
+def sessao_disponivel(session_id: str, user_id: Optional[str] = None) -> bool:
+    """Verifica se a sessao existe e nao expirou sem alterar last_accessed_at"""
+    db_path = _caminho_sessao(session_id)
+    if db_path is None or not os.path.exists(db_path):
+        return False
+    session = AnalysisSession(session_id, db_path)
+    if _expirada_por_tempo(session, time.time()) and not _tarefa_ativa(session_id):
+        return False
+    if session.user_id is not None and session.user_id != user_id:
+        return False
+    return True
+
+
 def remover_sessao(session_id: str):
     """Remove sessao do disco"""
     db_path = _caminho_sessao(session_id)

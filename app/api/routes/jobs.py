@@ -391,10 +391,9 @@ async def guest_analysis(
     request_uuid = str(uuid.uuid4())
     base_storage = get_storage_dir()
     guest_dir = os.path.join(base_storage, "guest", request_uuid)
-    os.makedirs(guest_dir, exist_ok=True)
-
     input_file = os.path.join(guest_dir, "input.txt")
     try:
+        os.makedirs(guest_dir, exist_ok=True)
         if input_mode == "text":
             with open(input_file, "w") as f:
                 f.write(input_text)

@@ -247,6 +247,11 @@ def _executar_async_task(task_id: str, attempt):
                 higher_is_better=payload_data["higher_is_better"],
                 classification_threshold=payload_data.get("classification_threshold", 0.95),
                 user_id=user_id,
+                classification_col=payload_data.get("classification_col"),
+                ppm_col=payload_data.get("ppm_col"),
+                peaks_col=payload_data.get("peaks_col"),
+                peptide_col=payload_data.get("peptide_col"),
+                protein_col=payload_data.get("protein_col"),
             )
         else:
             raise ValueError(f"Unknown task type: {task_type}")
