@@ -2,16 +2,16 @@ import re
 import logging
 from app.processors.utils import (
     MOTIVO_FORMATO, REASON_NO_PEPTIDE, linha_ignoravel, hgvs_residues,
-    codigo_aminoacido, load_proteins_fasta, parse_hgvs_input_line, write_fasta,
-    write_relation_header, write_relation_row
+    codigo_aminoacido, digest_tryptic, load_proteins_fasta, parse_hgvs_input_line,
+    write_fasta, write_relation_header, write_relation_row
 )
 
 logger = logging.getLogger(__name__)
 
 RE_INDEL_DEL_SINGLE = re.compile(r"^p\.([a-zA-Z]+)(\d+)del$", re.IGNORECASE)
 RE_INDEL_DEL_RANGE  = re.compile(r"^p\.([a-zA-Z]+)(\d+)_([a-zA-Z]+)(\d+)del$", re.IGNORECASE)
-RE_INDEL_INS        = re.compile(r"^p\.([a-zA-Z]+)(\d+)_?([a-zA-Z]*)(\d+)?ins([a-zA-Z]+)$", re.IGNORECASE)
-RE_INDEL_DELINS     = re.compile(r"^p\.([a-zA-Z]+)(\d+)_?([a-zA-Z]*)(\d+)?delins([a-zA-Z]+)$", re.IGNORECASE)
+RE_INDEL_INS        = re.compile(r"^p\.([a-zA-Z]+)(\d+)_?([a-zA-Z]*)(\d+)?ins([a-zA-Z\*]+)$", re.IGNORECASE)
+RE_INDEL_DELINS     = re.compile(r"^p\.([a-zA-Z]+)(\d+)_?([a-zA-Z]*)(\d+)?delins([a-zA-Z\*]+)$", re.IGNORECASE)
 
 def _inserted_residues(text: str):
     """Residuos inseridos em minusculas (marcam a regiao alterada) ou None se algum codigo for invalido"""
@@ -95,39 +95,31 @@ def _parse_indel_line(lin: str):
     return None
 
 def _stop_codon(peptideo: str):
-    """Trunca peptideo no stop (z), retorna None se fora do tamanho valido"""
+    """Trunca peptideo no stop (z) mantendo apenas a porcao anterior"""
     pos = peptideo.find("z")
     if pos == -1:
-        return None
-    pep = peptideo[:pos]
-    return pep if 7 <= len(pep) <= 35 else None
+        return peptideo
+    return peptideo[:pos]
 
-def _sitio_triptico(peptideo: str) -> str:
-    """Filtra apenas fragmentos tripticos validos (7-35 aa)"""
-    resultado = ""
-    for match in re.finditer(r"([^RK]+[RK]?)", peptideo, re.IGNORECASE):
-        pep = match.group(0)
-        if 7 <= len(pep) <= 35:
-            resultado += pep
-    return resultado
+def _sitio_triptico(peptideo: str) -> list:
+    """Retorna lista de (subpeptideo, offset_0based) tripticos validos de 7 a 35 aa"""
+    return [
+        (pep, offset)
+        for pep, offset in digest_tryptic(peptideo, case_sensitive=False)
+        if 7 <= len(pep) <= 35
+    ]
 
 def _reference_peptide(sequence: str, pos1: int) -> str:
-    marked = list(sequence)
-    marked[pos1 - 1] = marked[pos1 - 1].lower()
-    marked_seq = "".join(marked)
-    pepref = ""
-    for ref_match in re.finditer(r"([^RK]+[RK]?)", marked_seq):
-        ref_pep = ref_match.group(1)
-        if re.search(r"[a-z]", ref_pep):
-            pepref = ref_pep
-    return pepref
+    for ref_pep, start in digest_tryptic(sequence.upper()):
+        if start <= pos1 - 1 < start + len(ref_pep):
+            return ref_pep
+    return ""
 
 
 def _emit_mutated_peptides(aminoacidos: str, np: str, snp_id: str, mutacao: str, ref_pep_fn, dbsaida, dbrelacao):
     generated = 0
-    concat = ""
-    for match in re.finditer(r"([^RK]+[RK]?)", aminoacidos):
-        pep = match.group(1)
+    pieces = []
+    for pep, block_start in digest_tryptic(aminoacidos, case_sensitive=True):
         if not re.search(r"[a-z]", pep):
             continue
         pepref = ref_pep_fn(pep)
@@ -136,16 +128,17 @@ def _emit_mutated_peptides(aminoacidos: str, np: str, snp_id: str, mutacao: str,
             if not pep:
                 continue
         if re.search(r"[rk]", pep):
-            pep = _sitio_triptico(pep)
-        if pep and 7 <= len(pep) <= 35:
-            write_fasta(dbsaida, np, pep)
+            sub_peptides = _sitio_triptico(pep)
+        elif 7 <= len(pep) <= 35:
+            sub_peptides = [(pep, 0)]
+        else:
+            sub_peptides = []
+        for sub_pep, sub_offset in sub_peptides:
+            write_fasta(dbsaida, np, sub_pep)
             generated += 1
-            for p_match in re.finditer(r"([^RK]+[RK]?)", pep, re.IGNORECASE):
-                p = p_match.group(1)
-                pep_pos = aminoacidos.find(p, match.start())
-                write_relation_row(dbrelacao, np, snp_id, mutacao, pep_pos + 1, p, pepref)
-            concat += pep
-    return generated, concat
+            write_relation_row(dbrelacao, np, snp_id, mutacao, block_start + sub_offset + 1, sub_pep, pepref)
+            pieces.append(sub_pep)
+    return generated, pieces
 
 
 def process_indel(
@@ -166,8 +159,7 @@ def process_indel(
             if parsed:
                 target_bases.add(parsed[0])
     hash_proteinas = load_proteins_fasta(ref_fasta, target_bases=target_bases)
-    prev_id = None
-    concat_peptideo = ""
+    dbf_groups = {}
     resumo = {"aceitas": 0, "rejeitadas": []}
 
     with open(input_file, "r") as DBSNP, \
@@ -193,19 +185,19 @@ def process_indel(
                 resumo["rejeitadas"].append((lin.strip(), f"protein {np} not found in reference"))
                 continue
 
-            aminoacidos = hash_proteinas[np]
+            aminoacidos = hash_proteinas[np].upper()
             fim = var if isinstance(var, int) else pos1
             if pos1 < 1 or fim < pos1 or fim > len(aminoacidos):
                 resumo["rejeitadas"].append((lin.strip(), f"position out of protein bounds ({len(aminoacidos)} aa)"))
                 continue
             ref_codigo = codigo_aminoacido(ref)
-            if ref_codigo is None or ref_codigo != aminoacidos[pos1 - 1].upper():
+            if ref_codigo is None or ref_codigo != aminoacidos[pos1 - 1]:
                 resumo["rejeitadas"].append(
                     (lin.strip(), f"declared WT {ref} does not match reference {aminoacidos[pos1 - 1]} at position {pos1}")
                 )
                 continue
             # Residuo informado na segunda ponta do intervalo tambem precisa bater com a referencia
-            if ref2 and isinstance(var, int) and codigo_aminoacido(ref2) != aminoacidos[var - 1].upper():
+            if ref2 and isinstance(var, int) and codigo_aminoacido(ref2) != aminoacidos[var - 1]:
                 resumo["rejeitadas"].append(
                     (lin.strip(), f"declared WT {ref2} does not match reference {aminoacidos[var - 1]} at position {var}")
                 )
@@ -218,66 +210,59 @@ def process_indel(
                 resumo["rejeitadas"].append((lin.strip(), "insertion requires adjacent positions"))
                 continue
 
-            if prev_id and prev_id != np:
-                if concat_peptideo:
-                    write_fasta(DBFINAL, prev_id, concat_peptideo)
-                concat_peptideo = ""
             generated = 0
+            pieces = []
 
             # Caso 1: delecao simples
             if var == "del" and alt is None:
-                aminoacidos = aminoacidos[:pos1 - 1] + "x" + aminoacidos[pos1:]
-                for match in re.finditer(r"([^RK]+[RK]?)", aminoacidos):
-                    pep = match.group(1)
-                    if not re.search(r"[a-z]+", pep):
+                aa = aminoacidos[pos1 - 1]
+                aminoacidos_del = aminoacidos[:pos1 - 1] + "x" + aminoacidos[pos1:]
+                for pep, pep_pos in digest_tryptic(aminoacidos_del, case_sensitive=True):
+                    if "x" not in pep:
                         continue
-                    pep_pos = aminoacidos.index(pep)
-                    aa = hash_proteinas[np][pos1 - 1]
                     pepref = pep.replace("x", aa)
                     pep = pep.replace("x", "")
                     if 7 <= len(pep) <= 35:
                         write_fasta(DBSAIDA, np, pep)
                         generated += 1
                         write_relation_row(DBRELACAO, np, snp_id, mutacao, pep_pos + 1, pep, pepref)
-                        concat_peptideo += pep
+                        pieces.append(pep)
 
             # Caso 2: delecao e insercao
             elif var == "del" and alt == "ins":
                 referencia = aminoacidos
-                aminoacidos = aminoacidos[:pos1 - 1] + "".join(extra_aas) + aminoacidos[pos1:]
-                count, piece = _emit_mutated_peptides(
-                    aminoacidos, np, snp_id, mutacao, lambda _: _reference_peptide(referencia, pos1), DBSAIDA, DBRELACAO
+                aminoacidos_mut = aminoacidos[:pos1 - 1] + "".join(extra_aas) + aminoacidos[pos1:]
+                count, emitted = _emit_mutated_peptides(
+                    aminoacidos_mut, np, snp_id, mutacao, lambda _: _reference_peptide(referencia, pos1), DBSAIDA, DBRELACAO
                 )
                 generated += count
-                concat_peptideo += piece
+                pieces.extend(emitted)
 
             # Caso 3: apenas insercao
             elif indel == "ins":
                 pos2 = var
-                aminoacidos = aminoacidos[:pos1] + "".join(extra_aas) + aminoacidos[pos2 - 1:]
-                count, piece = _emit_mutated_peptides(
-                    aminoacidos, np, snp_id, mutacao, lambda p: re.sub(r"[a-z]+", "", p), DBSAIDA, DBRELACAO
+                aminoacidos_mut = aminoacidos[:pos1] + "".join(extra_aas) + aminoacidos[pos2 - 1:]
+                count, emitted = _emit_mutated_peptides(
+                    aminoacidos_mut, np, snp_id, mutacao, lambda p: re.sub(r"[a-z]+", "", p), DBSAIDA, DBRELACAO
                 )
                 generated += count
-                concat_peptideo += piece
+                pieces.extend(emitted)
 
             # Caso 4: delecao de intervalo
             elif indel == "del" and tipo is None and isinstance(var, int):
                 pos2 = var
                 referencia = aminoacidos
-                aminoacidos = aminoacidos[:pos1 - 1] + "x" + aminoacidos[pos2:]
-                for match in re.finditer(r"([^RK]+[RK]?)", aminoacidos):
-                    pep = match.group(1)
-                    if not re.search(r"[a-z]+", pep):
+                aminoacidos_del = aminoacidos[:pos1 - 1] + "x" + aminoacidos[pos2:]
+                for pep, pep_pos in digest_tryptic(aminoacidos_del, case_sensitive=True):
+                    if "x" not in pep:
                         continue
-                    pep_pos = aminoacidos.index(pep)
                     pep = pep.replace("x", "")
                     pepref = _reference_peptide(referencia, pos1)
                     if 7 <= len(pep) <= 35:
                         write_fasta(DBSAIDA, np, pep)
                         generated += 1
                         write_relation_row(DBRELACAO, np, snp_id, mutacao, pep_pos + 1, pep, pepref)
-                        concat_peptideo += pep
+                        pieces.append(pep)
 
             # Caso 5: indel complexo (del + ins de intervalo)
             else:
@@ -286,22 +271,22 @@ def process_indel(
                     continue
                 pos2 = var
                 referencia = aminoacidos
-                aminoacidos = aminoacidos[:pos1 - 1] + "".join(extra_aas) + aminoacidos[pos2:]
-                count, piece = _emit_mutated_peptides(
-                    aminoacidos, np, snp_id, mutacao, lambda _: _reference_peptide(referencia, pos1), DBSAIDA, DBRELACAO
+                aminoacidos_mut = aminoacidos[:pos1 - 1] + "".join(extra_aas) + aminoacidos[pos2:]
+                count, emitted = _emit_mutated_peptides(
+                    aminoacidos_mut, np, snp_id, mutacao, lambda _: _reference_peptide(referencia, pos1), DBSAIDA, DBRELACAO
                 )
                 generated += count
-                concat_peptideo += piece
+                pieces.extend(emitted)
 
             # Linha so conta como aceita depois de gerar o peptideo
             if generated:
                 resumo["aceitas"] += 1
+                dbf_groups.setdefault(np, []).extend(pieces)
             else:
                 resumo["rejeitadas"].append((lin.strip(), REASON_NO_PEPTIDE))
-            prev_id = np
 
-        if prev_id and concat_peptideo:
-            write_fasta(DBFINAL, prev_id, concat_peptideo)
+        for prot_id, peps in dbf_groups.items():
+            write_fasta(DBFINAL, prot_id, "".join(peps))
 
     if resumo["rejeitadas"]:
         logger.warning(

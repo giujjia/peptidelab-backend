@@ -2,8 +2,8 @@ import re
 import logging
 from app.processors.utils import (
     MOTIVO_FORMATO, linha_ignoravel,
-    CODON_TABLE, collect_hgvs_bases, parse_hgvs_input_line, translate_orf,
-    write_fasta, write_relation_header, write_relation_row,
+    CODON_TABLE, collect_hgvs_bases, digest_tryptic, parse_hgvs_input_line,
+    translate_orf, write_fasta, write_relation_header, write_relation_row,
     load_transcripts_versioned, load_nm_cds_versioned, resolve_transcript
 )
 
@@ -29,44 +29,28 @@ def _apply_snp(nucleotides: str, abs_pos: int, ref: str, alt: str):
 
 def _translate_readthrough(nucleotides: str, orf: int, stop_pos: int, new_aa: str) -> str:
     """Traduz substituindo o stop original pelo novo aa e continua ate o proximo stop"""
-    protein = ""
+    protein = []
     for i in range(orf, len(nucleotides) - 2, 3):
         aa_pos = (i - orf) // 3 + 1
         codon = nucleotides[i:i + 3].upper()
-        if codon not in CODON_TABLE:
-            break
-        aa = CODON_TABLE[codon]
+        aa = CODON_TABLE.get(codon)
         if aa == "STOP":
             if aa_pos == stop_pos:
-                protein += new_aa
+                protein.append(new_aa)
             else:
                 break
         else:
-            protein += aa
-    return protein
+            protein.append(aa if aa else "X")
+    return "".join(protein)
 
-def _find_tryptic(protein: str, stop_pos: int):
-    """Encontra ultimo R/K antes do stop e retorna sitio, peptideo triptico e posicao"""
-    site_pos = None
-    limit = min(stop_pos - 1, len(protein))
-    for i in range(limit):
-        if protein[i] in ("R", "K"):
-            site_pos = i
-
-    if site_pos is None:
-        return None, None, None
-
-    seq_sub = protein[site_pos:]
-    m = re.search(r"([^RK]+(R|K|$))", seq_sub)
-    if not m:
-        return None, None, None
-
-    pep = m.group(1)
-    if not (7 <= len(pep) <= 35):
-        return None, None, None
-
-    # Posicao pelo proprio casamento, nao pela primeira ocorrencia do texto na proteina
-    return site_pos, pep, site_pos + m.start(1)
+def _find_extension_peptides(protein: str, stop_pos: int) -> list:
+    """Retorna todos os peptideos tripticos validos (7 a 35 aa) que cruzam ou seguem o stop original"""
+    stop_index = stop_pos - 1
+    return [
+        (pep, pep_start)
+        for pep, pep_start in digest_tryptic(protein)
+        if pep_start + len(pep) > stop_index and 7 <= len(pep) <= 35
+    ]
 
 def process_stoploss(
     input_file: str,
@@ -119,6 +103,9 @@ def process_stoploss(
                 continue
             orf = cds_start - 1
             abs_pos = cds_start + cds_pos - 2
+            if not (cds_end - 3 <= abs_pos < cds_end):
+                resumo["rejeitadas"].append((linha, "variant is outside the stop codon"))
+                continue
 
             # Linha so conta como aceita depois de gerar o peptideo
             mutated = _apply_snp(nucleotides, abs_pos, ref, alt)
@@ -139,19 +126,17 @@ def process_stoploss(
                 resumo["rejeitadas"].append((linha, "no translated extension after stop codon"))
                 continue
 
-            site_pos, pep, pep_abs = _find_tryptic(protein, stop_pos)
-            if pep is None:
+            peptides = _find_extension_peptides(protein, stop_pos)
+            if not peptides:
                 resumo["rejeitadas"].append((linha, "no tryptic peptide in extension"))
                 continue
             resumo["aceitas"] += 1
 
             ref_protein = translate_orf(nucleotides, orf)
-            ref_sub = ref_protein[site_pos:site_pos + (stop_pos - site_pos) - 1]
-            m = re.search(r"([^RK]+(R|K|$))", ref_sub)
-            pep_ref = m.group(1) if m else ref_sub
-
-            write_fasta(out_f, np_id, pep)
-            write_relation_row(rel_f, np_id, rs_id, hgvs, pep_abs + 1, pep, pep_ref)
+            for pep, pep_abs in peptides:
+                pep_ref = ref_protein[pep_abs:] if pep_abs < len(ref_protein) else ""
+                write_fasta(out_f, np_id, pep)
+                write_relation_row(rel_f, np_id, rs_id, hgvs, pep_abs + 1, pep, pep_ref)
 
     for linha, nota in resumo["substituicoes"]:
         logger.warning(f"Stoploss: {nota} ({linha})")

@@ -174,14 +174,31 @@ def load_nm_cds_versioned(path: str, target_bases: Optional[set] = None) -> Dict
     return result
 
 
+def digest_tryptic(sequence: str, case_sensitive: bool = False) -> list:
+    """In silico tryptic digestion with proline rule returning (peptide, start_0based) tuples"""
+    peptides = []
+    start = 0
+    length = len(sequence)
+    cleavage = ("R", "K") if case_sensitive else ("R", "K", "r", "k")
+    for i in range(length):
+        if sequence[i] in cleavage:
+            if i + 1 < length and sequence[i + 1].upper() == "P":
+                continue
+            peptides.append((sequence[start:i + 1], start))
+            start = i + 1
+    if start < length:
+        peptides.append((sequence[start:], start))
+    return peptides
+
+
 def translate_orf(nucleotides: str, orf: int) -> str:
     protein = []
     for i in range(orf, len(nucleotides) - 2, 3):
         codon = nucleotides[i:i + 3].upper()
         aa = CODON_TABLE.get(codon)
-        if not aa or aa == "STOP":
+        if aa == "STOP":
             break
-        protein.append(aa)
+        protein.append(aa if aa else "X")
     return "".join(protein)
 
 

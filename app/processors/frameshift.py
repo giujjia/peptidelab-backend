@@ -52,7 +52,7 @@ def _parse_hgvs(hgvs: str):
     return None
 
 
-def aplicar_hgvs_cdna(nucleotides: str, orf: int, hgvs: str):
+def aplicar_hgvs_cdna(nucleotides: str, orf: int, hgvs: str, cds_len: int = None):
     """Aplica variante cDNA (posicoes base 1 relativas ao inicio do CDS em orf)
 
     Retorna (sequencia_mutada, bases_removidas, bases_inseridas) ou None quando a
@@ -63,6 +63,8 @@ def aplicar_hgvs_cdna(nucleotides: str, orf: int, hgvs: str):
         return None
     tipo, pos1, pos2, ref, novas = parsed
     if pos1 < 1 or pos2 < pos1:
+        return None
+    if cds_len is not None and pos2 > cds_len:
         return None
     if tipo == "ins" and pos2 != pos1 + 1:
         return None
@@ -132,17 +134,26 @@ def process_frameshift(
                 resumo["rejeitadas"].append((linha, f"CDS {cds_start}-{cds_end} out of transcript bounds ({len(nucleotides)} nt)"))
                 continue
             orf = cds_start - 1
+            cds_len = cds_end - cds_start + 1
             ref_protein_len = (cds_end - cds_start) // 3
 
-            aplicada = aplicar_hgvs_cdna(nucleotides, orf, hgvs)
+            aplicada = aplicar_hgvs_cdna(nucleotides, orf, hgvs, cds_len=cds_len)
             if aplicada is None:
-                resumo["rejeitadas"].append((linha, "invalid variant, out of transcript bounds, or declared bases do not match reference"))
+                resumo["rejeitadas"].append((linha, "invalid variant, out of CDS bounds, or declared bases do not match reference"))
                 continue
             sequence, removidas, inseridas = aplicada
             is_inframe = (inseridas - removidas) % 3 == 0
-            resumo["aceitas"] += 1
 
             protein = translate_orf(sequence, orf)
+            if not protein:
+                resumo["rejeitadas"].append((linha, "variant produces empty protein sequence"))
+                continue
+            if is_inframe:
+                ref_protein = translate_orf(nucleotides, orf)
+                if protein == ref_protein:
+                    resumo["rejeitadas"].append((linha, "variant does not change the translated protein"))
+                    continue
+            resumo["aceitas"] += 1
 
             is_ext = (not is_inframe) and (len(protein) > ref_protein_len)
 

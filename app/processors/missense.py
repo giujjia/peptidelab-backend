@@ -2,8 +2,8 @@ import re
 import logging
 from app.processors.utils import (
     MOTIVO_FORMATO, REASON_NO_PEPTIDE, linha_ignoravel, hgvs_residues,
-    codigo_aminoacido, load_proteins_fasta, parse_hgvs_input_line, write_fasta,
-    write_relation_header, write_relation_row
+    codigo_aminoacido, digest_tryptic, load_proteins_fasta, parse_hgvs_input_line,
+    write_fasta, write_relation_header, write_relation_row
 )
 
 logger = logging.getLogger(__name__)
@@ -62,8 +62,7 @@ def process_missense(input_file: str, ref_fasta: str, output_fasta: str, output_
                 target_bases.add(parsed[0])
     hash_proteinas = load_proteins_fasta(ref_fasta, target_bases=target_bases)
 
-    concat_peptideo = ""
-    prev_id = None
+    dbf_groups = {}
     resumo = {"aceitas": 0, "rejeitadas": []}
 
     with open(input_file, 'r') as DBSNP, \
@@ -105,18 +104,7 @@ def process_missense(input_file: str, ref_fasta: str, output_fasta: str, output_
             reason = REASON_NO_PEPTIDE
 
             aminoacidos_mut = aminoacidos[:pos - 1] + alt_code + aminoacidos[pos:]
-
-            # Tryptic digestion with Proline rule
-            peptides = []
-            start = 0
-            for i in range(len(aminoacidos_mut)):
-                if aminoacidos_mut[i] in ['R', 'K']:
-                    if i + 1 < len(aminoacidos_mut) and aminoacidos_mut[i+1] == 'P':
-                        continue
-                    peptides.append((aminoacidos_mut[start:i+1], start))
-                    start = i + 1
-            if start < len(aminoacidos_mut):
-                peptides.append((aminoacidos_mut[start:], start))
+            peptides = digest_tryptic(aminoacidos_mut)
 
             # Find the mutated peptide
             for pep_seq, pep_start in peptides:
@@ -136,17 +124,17 @@ def process_missense(input_file: str, ref_fasta: str, output_fasta: str, output_
 
                     if 7 <= len(pepmutado) <= 35:
                         reason = None
-                        pepref = aminoacidos[pep_start:pep_start+len(pepmutado)]
+                        wt_peptides = digest_tryptic(aminoacidos)
+                        pepref = aminoacidos[pep_start:pep_start + len(pepmutado)]
+                        for wt_seq, wt_start in wt_peptides:
+                            wt_end = wt_start + len(wt_seq)
+                            if wt_start <= pos - 1 < wt_end:
+                                if pep_start + len(pepmutado) <= wt_end:
+                                    pepref = wt_seq
+                                break
 
                         write_fasta(DBSAIDA, id_, pepmutado)
-
-                        if prev_id and prev_id != id_:
-                            write_fasta(DBFINAL, prev_id, concat_peptideo)
-                            concat_peptideo = ""
-
-                        prev_id = id_
-                        concat_peptideo += pepmutado
-
+                        dbf_groups.setdefault(id_, []).append(pepmutado)
                         write_relation_row(DBRELACAO, id_, snp, mutacao, pep_start + 1, pepmutado, pepref)
                     else:
                         reason = f"tryptic peptide length {len(pepmutado)} aa is outside 7 to 35"
@@ -159,8 +147,8 @@ def process_missense(input_file: str, ref_fasta: str, output_fasta: str, output_
             else:
                 resumo["aceitas"] += 1
 
-        if prev_id:
-            write_fasta(DBFINAL, prev_id, concat_peptideo)
+        for prot_id, peps in dbf_groups.items():
+            write_fasta(DBFINAL, prot_id, "".join(peps))
 
     if resumo["rejeitadas"]:
         logger.warning(
