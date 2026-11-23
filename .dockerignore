@@ -4,7 +4,6 @@ venv/
 **/*.py[cod]
 .env
 .env.*
-!.env.example
 .git/
 storage/
 scratch/

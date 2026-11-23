@@ -56,8 +56,9 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_production_secrets(self):
-        if self.ENVIRONMENT.lower() == "production" and len(self.JWT_SECRET) < 32:
-            raise ValueError("JWT_SECRET must be at least 32 characters in production")
+        if self.ENVIRONMENT.lower() == "production":
+            if len(self.JWT_SECRET) < 32 or "peptidelabdevelopment" in self.JWT_SECRET.lower():
+                raise ValueError("JWT_SECRET must be a strong 32+ char secret in production")
         return self
 
 
